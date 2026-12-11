@@ -1,0 +1,1196 @@
+<script setup lang="ts">
+/**
+ * LuigiPanel — built-in assistant panel for HW2C Studio.
+ *
+ * Ported from the personal-agent-platform "构建助手" (Studio Assistant)
+ * design: floating robot FAB with rocket-transform animation, right-side
+ * drawer, inline confirmation cards, and notice cards for errors.
+ *
+ * Luigi is rule-driven (backend /api/assistant/chat): it reads the workspace
+ * snapshot, answers configuration questions, and proposes actions
+ * (generate firmware / download YAML) that require explicit confirmation.
+ * Luigi never executes anything by itself.
+ */
+import { ref, computed, watch, nextTick, onMounted, onUnmounted } from 'vue'
+
+// ---- Types ----
+interface Proposal {
+    action: 'generate_firmware' | 'download_yaml' | 'compile_project' | 'flash_firmware'
+    label: string
+    summary: string
+}
+
+interface ChatMessage {
+    id: number
+    role: 'user' | 'assistant' | 'notice'
+    text: string
+    /** When set, this assistant message carries an inline confirmation card. */
+    proposal?: Proposal
+    /** Confirmation card state: null = pending, 'confirmed' | 'cancelled' | 'done' */
+    cardState?: 'pending' | 'confirmed' | 'cancelled' | 'done' | 'error'
+    cardNote?: string
+    noticeLevel?: 'err' | 'ok' | 'info'
+    at?: string
+    /** Consecutive identical notice counter (merge duplicates instead of stacking). */
+    count?: number
+}
+
+interface WorkspaceSnapshot {
+    mcu: Record<string, unknown> | null
+    pins: Record<string, unknown>[]
+    peripherals: Record<string, unknown>[]
+    tasks: Record<string, unknown>[]
+    event_task: Record<string, unknown> | null
+    project: Record<string, unknown> | null
+    interrupts: Record<string, unknown>[]
+    routings: Record<string, unknown>[]
+    peripheral_assign: Record<string, unknown>[]
+    clock: Record<string, unknown> | null
+    flash_partitions: Record<string, unknown>[]
+    behavior: Record<string, unknown> | null
+    validation_issues: Record<string, unknown>[]
+    has_yaml: boolean
+}
+
+const props = defineProps<{
+    /** Current workspace snapshot; Luigi reads it read-only. */
+    workspace: () => WorkspaceSnapshot
+    /** Executed after the user confirms a generate_firmware proposal. */
+    onGenerate: () => Promise<void> | void
+    /** Executed after the user confirms a download_yaml proposal. */
+    onDownloadYaml: () => Promise<void> | void
+    /** Executed after the user confirms a compile_project proposal. */
+    onCompile?: () => Promise<void> | void
+    /** Executed after the user confirms a flash_firmware proposal. */
+    onFlash?: () => Promise<void> | void
+}>()
+
+// ---- State ----
+const STORAGE_KEY = 'hw2c-studio.luigi'
+const LLM_CONFIG_KEY = 'hw2c-studio.luigi.llm'
+const open = ref(false)
+const expanded = ref(false)
+const busy = ref(false)
+const unseen = ref(false)
+const inputText = ref('')
+const messages = ref<ChatMessage[]>([])
+let msgSeq = 0
+
+// ---- LLM Configuration ----
+interface LLMConfig {
+    enabled: boolean
+    provider: string
+    model: string
+    api_key: string
+    base_url: string
+    temperature: number
+    max_tokens: number
+}
+
+const showSettings = ref(false)
+const llmConfig = ref<LLMConfig>({
+    enabled: false,
+    provider: 'openai',
+    model: 'gpt-4o-mini',
+    api_key: '',
+    base_url: '',
+    temperature: 0.7,
+    max_tokens: 2048,
+})
+
+function loadLLMConfig() {
+    try {
+        const raw = localStorage.getItem(LLM_CONFIG_KEY)
+        if (!raw) return
+        const data = JSON.parse(raw)
+        llmConfig.value = { ...llmConfig.value, ...data }
+    } catch { /* ignore */ }
+}
+
+function saveLLMConfig() {
+    try {
+        localStorage.setItem(LLM_CONFIG_KEY, JSON.stringify(llmConfig.value))
+    } catch { /* ignore */ }
+}
+
+function toggleSettings() {
+    showSettings.value = !showSettings.value
+    if (showSettings.value) {
+        loadLLMConfig()
+    }
+}
+
+const logRef = ref<HTMLElement | null>(null)
+const inputRef = ref<HTMLTextAreaElement | null>(null)
+
+// Rocket animation state machine: idle → morph (240ms) → launch (580ms) → open
+// Close: landing (520ms) → morph back. Skipped entirely under prefers-reduced-motion.
+const fabState = ref<'idle' | 'morph' | 'launch' | 'landing'>('idle')
+const reduceMotion = ref(false)
+let animTimers: number[] = []
+
+// ---- Persistence ----
+function loadPersisted() {
+    try {
+        const raw = localStorage.getItem(STORAGE_KEY)
+        if (!raw) return
+        const data = JSON.parse(raw)
+        if (typeof data.expanded === 'boolean') expanded.value = data.expanded
+        if (typeof data.open === 'boolean') open.value = data.open
+        if (Array.isArray(data.messages)) {
+            // Restore messages but reset any pending cards to a safe state.
+            messages.value = data.messages.slice(-50).map((m: ChatMessage) => ({
+                ...m,
+                cardState: m.cardState === 'pending' ? 'cancelled' : m.cardState,
+                cardNote: m.cardState === 'pending' ? '页面刷新，此确认已失效' : m.cardNote,
+            }))
+            // Restore msgSeq past the highest restored id so new messages don't collide.
+            msgSeq = messages.value.reduce((max, m) => Math.max(max, m.id), 0)
+        }
+    } catch { /* private mode / corrupt data — start fresh */ }
+}
+
+function persist() {
+    try {
+        localStorage.setItem(STORAGE_KEY, JSON.stringify({
+            expanded: expanded.value,
+            open: open.value,
+            messages: messages.value.slice(-50),
+        }))
+    } catch { /* ignore */ }
+}
+
+watch([open, expanded, messages], persist, { deep: true })
+
+// ---- Time formatting ----
+function fmtTime(iso?: string): string {
+    if (!iso) return ''
+    const d = new Date(iso)
+    const pad = (n: number) => String(n).padStart(2, '0')
+    return `${pad(d.getHours())}:${pad(d.getMinutes())}`
+}
+
+function nowIso(): string { return new Date().toISOString() }
+
+// ---- Notice cards ----
+function addNotice(text: string, level: 'err' | 'ok' | 'info' = 'info') {
+    // Same text consecutively → merge with a counter instead of stacking duplicates.
+    const last = messages.value[messages.value.length - 1]
+    if (last && last.role === 'notice' && last.noticeLevel === level && last.text === text) {
+        last.count = (last.count || 1) + 1
+        return
+    }
+    messages.value.push({
+        id: ++msgSeq, role: 'notice', text, noticeLevel: level, at: nowIso(),
+    })
+    // Notice cards are transient system feedback — follow only when the user is
+    // already at the bottom; otherwise leave the marker alone.
+    if (isAtBottom()) nextTick(() => scrollToEnd(false))
+}
+
+// ---- Scroll management (follow / quiet / unseen marker) ----
+function isAtBottom(): boolean {
+    const log = logRef.value
+    if (!log) return true
+    return log.scrollTop + log.clientHeight >= log.scrollHeight - 4
+}
+
+function scrollToEnd(smooth = false) {
+    const log = logRef.value
+    if (!log) return
+    const target = log.scrollHeight
+    const far = target - log.scrollTop > log.clientHeight * 2
+    if (smooth && !far) {
+        log.scrollTo({ top: target, behavior: 'smooth' })
+    } else {
+        log.scrollTop = target
+    }
+    unseen.value = false
+}
+
+function onLogScroll() {
+    // User scrolled up while new content arrives → mark unseen instead of dragging.
+    if (!isAtBottom()) unseen.value = true
+    else unseen.value = false
+}
+
+function scrollToLatest() {
+    scrollToEnd(true)
+}
+
+// ---- Auto-grow input (64–180px, then internal scroll) ----
+const INPUT_MIN = 64
+const INPUT_MAX = 180
+function autoGrow() {
+    const el = inputRef.value
+    if (!el) return
+    el.style.height = 'auto'
+    const next = Math.min(Math.max(el.scrollHeight, INPUT_MIN), INPUT_MAX)
+    el.style.height = `${next}px`
+    el.style.overflowY = el.scrollHeight > INPUT_MAX ? 'auto' : 'hidden'
+}
+watch(inputText, () => nextTick(autoGrow))
+
+// ---- Send message ----
+async function send() {
+    const text = inputText.value.trim()
+    if (!text || busy.value) return
+    inputText.value = ''
+    nextTick(autoGrow)
+
+    // Record position BEFORE pushing: only follow if the user was already at
+    // the bottom. If they had scrolled up to read history, keep them there and
+    // raise the unseen marker instead of dragging them down (source-project rule).
+    const wasAtBottom = isAtBottom()
+    messages.value.push({ id: ++msgSeq, role: 'user', text, at: nowIso() })
+    if (wasAtBottom) nextTick(() => scrollToEnd(false))
+    else unseen.value = true
+    busy.value = true
+
+    try {
+        // Build request body with optional LLM config
+        const requestBody: Record<string, unknown> = {
+            message: text,
+            workspace: props.workspace(),
+        }
+
+        // Include LLM config if enabled
+        if (llmConfig.value.enabled) {
+            requestBody.llm_config = {
+                provider: llmConfig.value.provider,
+                model: llmConfig.value.model,
+                api_key: llmConfig.value.api_key,
+                base_url: llmConfig.value.base_url,
+                temperature: llmConfig.value.temperature,
+                max_tokens: llmConfig.value.max_tokens,
+            }
+            // Include conversation history (last 10 messages)
+            const history = messages.value
+                .filter(m => m.role === 'user' || m.role === 'assistant')
+                .slice(-10)
+                .map(m => ({ role: m.role, content: m.text }))
+            requestBody.conversation_history = history
+        }
+
+        const resp = await fetch('/api/assistant/chat', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(requestBody),
+        })
+        if (!resp.ok) {
+            const t = await resp.text()
+            throw new Error(`HTTP ${resp.status}: ${t.slice(0, 200)}`)
+        }
+        const data = await resp.json()
+        const msg: ChatMessage = {
+            id: ++msgSeq,
+            role: 'assistant',
+            text: data.reply || '（没有回答）',
+            at: nowIso(),
+        }
+        if (data.proposal) {
+            msg.proposal = data.proposal
+            msg.cardState = 'pending'
+        }
+        messages.value.push(msg)
+        // Follow mode: only scroll if the user was at the bottom when they sent
+        // (and hasn't scrolled up since). Otherwise keep them reading history and
+        // mark the new reply as unseen. Double rAF: first frame lets Vue patch the
+        // DOM, second frame lets the browser lay it out so scrollHeight is final.
+        const stayAtBottom = wasAtBottom && isAtBottom()
+        if (stayAtBottom) {
+            nextTick(() => requestAnimationFrame(() => scrollToEnd(false)))
+        } else {
+            unseen.value = true
+        }
+    } catch (e: unknown) {
+        const text = e instanceof Error ? e.message : String(e)
+        addNotice(`没能联系上 Luigi 后端：${text}`, 'err')
+    } finally {
+        busy.value = false
+    }
+}
+
+function onKeydown(e: KeyboardEvent) {
+    if (e.key === 'Enter' && !e.shiftKey) {
+        e.preventDefault()
+        send()
+    }
+}
+
+/** Clickable example questions in the empty state — one tap to start. */
+const sampleQuestions = ['当前工程概况', '有哪些任务', '有没有引脚冲突', '生成固件']
+
+function askSample(q: string) {
+    if (busy.value) return
+    inputText.value = q
+    nextTick(() => { autoGrow(); send() })
+}
+
+// ---- Confirmation card actions ----
+async function resolveProposal(msg: ChatMessage, action: 'confirm' | 'cancel') {
+    if (!msg.proposal || msg.cardState !== 'pending') return
+    if (action === 'cancel') {
+        msg.cardState = 'cancelled'
+        msg.cardNote = '已取消，未执行任何操作。'
+        return
+    }
+    msg.cardState = 'done'
+    msg.cardNote = '执行中…'
+    try {
+        if (msg.proposal.action === 'generate_firmware') {
+            await props.onGenerate()
+            msg.cardNote = '固件已生成并开始下载。'
+        } else if (msg.proposal.action === 'download_yaml') {
+            await props.onDownloadYaml()
+            msg.cardNote = 'hardware.yaml 已下载。'
+        } else if (msg.proposal.action === 'compile_project') {
+            if (props.onCompile) {
+                await props.onCompile()
+                msg.cardNote = '项目编译完成。'
+            } else {
+                msg.cardNote = '编译功能未配置。'
+            }
+        } else if (msg.proposal.action === 'flash_firmware') {
+            if (props.onFlash) {
+                await props.onFlash()
+                msg.cardNote = '固件烧录完成。'
+            } else {
+                msg.cardNote = '烧录功能未配置。'
+            }
+        }
+        msg.cardState = 'done'
+    } catch (e: unknown) {
+        const text = e instanceof Error ? e.message : String(e)
+        msg.cardState = 'error'
+        msg.cardNote = `执行失败：${text}`
+        addNotice(`动作执行失败：${text}`, 'err')
+    }
+}
+
+// ---- Open / close with rocket animation ----
+function clearTimers() {
+    animTimers.forEach(t => clearTimeout(t))
+    animTimers = []
+}
+
+function openPanel() {
+    if (open.value || busy.value) return
+    if (reduceMotion.value) {
+        open.value = true
+        afterOpen()
+        return
+    }
+    // morph (240ms) → launch (580ms) → open panel
+    fabState.value = 'morph'
+    animTimers.push(window.setTimeout(() => {
+        fabState.value = 'launch'
+    }, 240))
+    animTimers.push(window.setTimeout(() => {
+        fabState.value = 'idle'
+        open.value = true
+        afterOpen()
+    }, 240 + 580))
+}
+
+function afterOpen() {
+    nextTick(() => {
+        // Double rAF: DOM patch + layout settle before measuring scrollHeight.
+        requestAnimationFrame(() => scrollToEnd(false))
+        // Do NOT auto-focus the textarea: the green focus ring on an empty
+        // composer reads like an error state, and stealing focus surprises
+        // users who just wanted to read the panel. Focus on explicit click.
+    })
+}
+
+function closePanel() {
+    if (!open.value) return
+    open.value = false
+    if (reduceMotion.value) {
+        fabState.value = 'idle'
+        return
+    }
+    // landing (520ms) → robot interpolates back via CSS transitions
+    fabState.value = 'landing'
+    clearTimers()
+    animTimers.push(window.setTimeout(() => {
+        fabState.value = 'idle'
+    }, 520))
+}
+
+function onFabClick() {
+    if (open.value) closePanel()
+    else openPanel()
+}
+
+// ---- Workspace snapshot helper (exposed for parent) ----
+// The parent builds the snapshot; Luigi only reads it.
+
+// ---- Lifecycle ----
+onMounted(() => {
+    reduceMotion.value = window.matchMedia('(prefers-reduced-motion: reduce)').matches
+    loadPersisted()
+    nextTick(autoGrow)
+})
+
+onUnmounted(() => {
+    clearTimers()
+})
+
+const canSend = computed(() => inputText.value.trim().length > 0 && !busy.value)
+const hasMessages = computed(() => messages.value.length > 0)
+
+/**
+ * Hide the "你 / Luigi + time" label when the previous message is from the
+ * same role — consecutive messages from one speaker read as one thread, and
+ * repeating the label on every bubble is noise.
+ */
+function showWho(msg: ChatMessage, index: number): boolean {
+    if (index === 0) return true
+    const prev = messages.value[index - 1]
+    return prev.role !== msg.role
+}
+
+defineExpose({ open: openPanel, close: closePanel })
+</script>
+
+<template>
+    <!-- Floating robot FAB -->
+    <button
+        class="luigi-fab"
+        :class="[
+            { hidden: open, busy: busy },
+            fabState === 'morph' ? 'is-rocket' : '',
+            fabState === 'launch' ? 'is-launch' : '',
+            fabState === 'landing' ? 'is-landing' : '',
+        ]"
+        type="button"
+        :title="open ? '收起 Luigi' : 'Luigi 助手'"
+        aria-label="Luigi 助手"
+        @click="onFabClick"
+    >
+        <span class="luigi-bot" aria-hidden="true">
+            <svg class="bot-svg" viewBox="0 0 48 48" fill="none">
+                <!-- Antenna: retracts when transforming -->
+                <g class="bot-antenna">
+                    <line x1="24" y1="13.4" x2="24" y2="9.8" stroke="currentColor" stroke-width="2" stroke-linecap="round" />
+                    <circle class="bot-antenna-dot" cx="24" cy="7.4" r="1.9" fill="currentColor" />
+                </g>
+                <!-- Ears: move down and outward → become fins -->
+                <rect class="bot-ear bot-ear-l" x="5.2" y="19" width="5" height="10" rx="2.5" fill="currentColor" />
+                <rect class="bot-ear bot-ear-r" x="37.8" y="19" width="5" height="10" rx="2.5" fill="currentColor" />
+                <!-- Head: narrows and stretches → rocket body -->
+                <rect class="bot-head" x="10" y="13" width="28" height="22" rx="7" fill="currentColor" />
+                <!-- Eyes: converge to middle and enlarge → one porthole.
+                     Kept OUT of the head group: the head squashes horizontally,
+                     eyes inside would become slits; the porthole must stay round. -->
+                <g class="bot-eye bot-eye-l"><circle class="bot-eye-dot" cx="18" cy="22.4" r="2.4" fill="var(--bg-card)" /></g>
+                <g class="bot-eye bot-eye-r"><circle class="bot-eye-dot" cx="30" cy="22.4" r="2.4" fill="var(--bg-card)" /></g>
+                <rect class="bot-mouth" x="20.6" y="27.5" width="6.8" height="1.9" rx=".95" fill="var(--bg-card)" />
+                <!-- Flame: transparent until launch -->
+                <g class="bot-flame">
+                    <path d="M24 48c-3.4-2.6-5.4-6.2-5.4-9.6 0-1.4 2.4-2.6 5.4-2.6s5.4 1.2 5.4 2.6c0 3.4-2 7-5.4 9.6z" fill="#f0883e" />
+                    <path d="M24 45.2c-1.7-1.3-2.7-3.1-2.7-4.8 0-.7 1.2-1.3 2.7-1.3s2.7.6 2.7 1.3c0 1.7-1 3.5-2.7 4.8z" fill="#fbbf24" />
+                </g>
+            </svg>
+        </span>
+    </button>
+
+    <!-- Drawer -->
+    <aside
+        v-show="open"
+        class="luigi-drawer"
+        :class="{ expanded: expanded }"
+        role="dialog"
+        aria-label="Luigi 助手面板"
+    >
+        <header class="luigi-head">
+            <span class="luigi-badge" aria-hidden="true">
+                <span class="luigi-bot">
+                    <svg class="bot-svg" viewBox="0 0 48 48" fill="none">
+                        <g class="bot-antenna">
+                            <line x1="24" y1="13.4" x2="24" y2="9.8" stroke="currentColor" stroke-width="2" stroke-linecap="round" />
+                            <circle class="bot-antenna-dot" cx="24" cy="7.4" r="1.9" fill="currentColor" />
+                        </g>
+                        <rect class="bot-ear bot-ear-l" x="5.2" y="19" width="5" height="10" rx="2.5" fill="currentColor" />
+                        <rect class="bot-ear bot-ear-r" x="37.8" y="19" width="5" height="10" rx="2.5" fill="currentColor" />
+                        <rect class="bot-head" x="10" y="13" width="28" height="22" rx="7" fill="currentColor" />
+                        <g class="bot-eye bot-eye-l"><circle class="bot-eye-dot" cx="18" cy="22.4" r="2.4" fill="var(--bg-card)" /></g>
+                        <g class="bot-eye bot-eye-r"><circle class="bot-eye-dot" cx="30" cy="22.4" r="2.4" fill="var(--bg-card)" /></g>
+                        <rect class="bot-mouth" x="20.6" y="27.5" width="6.8" height="1.9" rx=".95" fill="var(--bg-card)" />
+                    </svg>
+                </span>
+            </span>
+            <div class="luigi-title">
+                <strong>Luigi</strong>
+                <span>HW2C Studio 助手</span>
+            </div>
+            <div class="luigi-acts">
+                <!-- Order: settings → read (scroll to latest) → view (resize) → exit (close). -->
+                <button
+                    class="icon-btn"
+                    type="button"
+                    title="设置"
+                    aria-label="设置"
+                    @click="toggleSettings"
+                >
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                        <circle cx="12" cy="12" r="3" />
+                        <path d="M12 1v6m0 6v6m9.4-9.4h-6m-6 0H3.6m16.2-6.6l-4.2 4.2m-4.2 4.2l-4.2 4.2m12.6 0l-4.2-4.2m-4.2-4.2L5.2 5.2" />
+                    </svg>
+                </button>
+                <button
+                    class="icon-btn"
+                    type="button"
+                    title="滚动到最新"
+                    aria-label="滚动到最新"
+                    :class="{ 'has-new': unseen }"
+                    @click="scrollToLatest"
+                >
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                        <path d="M20.5 12a8.5 8.5 0 1 1-2.6-6.1" />
+                        <path d="M20.7 4.6v4.9h-4.9" />
+                    </svg>
+                </button>
+                <button
+                    class="icon-btn"
+                    type="button"
+                    :title="expanded ? '恢复尺寸' : '放大窗口'"
+                    :aria-label="expanded ? '恢复尺寸' : '放大窗口'"
+                    @click="expanded = !expanded"
+                >
+                    <svg v-if="!expanded" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                        <path d="M4 9V4h5M20 9V4h-5M20 15v5h-5M4 15v5h5" />
+                    </svg>
+                    <svg v-else viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                        <path d="M9 4v5H4M15 4v5h5M15 20v-5h5M9 20v-5H4" />
+                    </svg>
+                </button>
+                <button
+                    class="icon-btn"
+                    type="button"
+                    title="关闭"
+                    aria-label="关闭"
+                    @click="closePanel"
+                >
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                        <path d="M6 6l12 12M18 6L6 18" />
+                    </svg>
+                </button>
+            </div>
+        </header>
+
+        <!-- LLM Settings Panel -->
+        <div v-if="showSettings" class="llm-settings-panel">
+            <div class="settings-header">
+                <h4>LLM Configuration</h4>
+                <button class="close-settings" @click="toggleSettings">&times;</button>
+            </div>
+            <div class="settings-body">
+                <label class="setting-row">
+                    <input type="checkbox" v-model="llmConfig.enabled" @change="saveLLMConfig" />
+                    <span>Enable LLM mode</span>
+                </label>
+                <div v-if="llmConfig.enabled" class="settings-fields">
+                    <label class="setting-field">
+                        <span>Provider</span>
+                        <select v-model="llmConfig.provider" @change="saveLLMConfig">
+                            <option value="openai">OpenAI</option>
+                            <option value="ollama">Ollama (local)</option>
+                            <option value="vllm">vLLM (local)</option>
+                        </select>
+                    </label>
+                    <label class="setting-field">
+                        <span>Model</span>
+                        <input type="text" v-model="llmConfig.model" placeholder="gpt-4o-mini" @change="saveLLMConfig" />
+                    </label>
+                    <label class="setting-field">
+                        <span>API Key</span>
+                        <input type="password" v-model="llmConfig.api_key" placeholder="sk-..." @change="saveLLMConfig" />
+                    </label>
+                    <label class="setting-field">
+                        <span>Base URL</span>
+                        <input type="text" v-model="llmConfig.base_url" placeholder="https://api.openai.com/v1" @change="saveLLMConfig" />
+                    </label>
+                    <label class="setting-field">
+                        <span>Temperature: {{ llmConfig.temperature }}</span>
+                        <input type="range" min="0" max="2" step="0.1" v-model.number="llmConfig.temperature" @change="saveLLMConfig" />
+                    </label>
+                    <p class="settings-note">
+                        LLM mode uses natural language understanding for better responses.
+                        API key is stored locally in your browser.
+                    </p>
+                </div>
+            </div>
+        </div>
+
+        <!-- Message log -->
+        <div ref="logRef" class="luigi-log" @scroll="onLogScroll">
+            <div v-if="!hasMessages" class="luigi-intro">
+                <strong>Luigi</strong><br />
+                我是 HW2C Studio 的内置助手。可以问我当前工程配置：MCU 资源、引脚、外设、
+                FreeRTOS 任务、绑定、时钟、Flash 分区，也能诊断约束冲突。<br />
+                我能提议执行「生成固件」「下载 YAML」——执行前会给你一张确认卡，点了才生效。<br />
+                <span class="muted">烧录硬件、改项目代码、连接 PLC 不在范围内。</span>
+                <div class="intro-samples">
+                    <button v-for="s in sampleQuestions" :key="s" class="sample-chip" type="button" @click="askSample(s)">{{ s }}</button>
+                </div>
+            </div>
+
+            <div
+                v-for="(msg, index) in messages"
+                :key="msg.id"
+                class="luigi-msg"
+                :class="[msg.role, msg.noticeLevel || '']"
+            >
+                <!-- Notice card: not something Luigi said — left color bar, stays visible -->
+                <template v-if="msg.role === 'notice'">
+                    <div class="n-head">
+                        <svg v-if="msg.noticeLevel === 'err'" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" class="n-ico" aria-hidden="true">
+                            <circle cx="12" cy="12" r="10" /><path d="M12 8v4M12 16h.01" />
+                        </svg>
+                        <svg v-else viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" class="n-ico" aria-hidden="true">
+                            <circle cx="12" cy="12" r="10" /><path d="M12 16v-4M12 8h.01" />
+                        </svg>
+                        <span>{{ msg.noticeLevel === 'err' ? '没能完成这一步' : '提示' }}</span>
+                        <span v-if="msg.at" class="n-time">{{ fmtTime(msg.at) }}</span>
+                    </div>
+                    <div class="n-body">{{ msg.text }}</div>
+                    <div v-if="msg.count && msg.count > 1" class="n-count">同类提示 ×{{ msg.count }}</div>
+                </template>
+
+                <!-- User bubble -->
+                <template v-else-if="msg.role === 'user'">
+                    <div v-if="showWho(msg, index)" class="msg-who">你 <span class="msg-time">{{ fmtTime(msg.at) }}</span></div>
+                    <div class="msg-body">{{ msg.text }}</div>
+                </template>
+
+                <!-- Assistant bubble + optional confirmation card -->
+                <template v-else>
+                    <div v-if="showWho(msg, index)" class="msg-who">Luigi <span class="msg-time">{{ fmtTime(msg.at) }}</span></div>
+                    <div class="msg-body rich">{{ msg.text }}</div>
+
+                    <!-- Inline confirmation card: shows what will change, confirm/cancel.
+                         Title reflects current state — a resolved card must not still say 待确认. -->
+                    <div v-if="msg.proposal" class="luigi-card" :class="msg.cardState">
+                        <div class="c-title">
+                            <template v-if="msg.cardState === 'pending'">待确认 · {{ msg.proposal.label }}</template>
+                            <template v-else-if="msg.cardState === 'cancelled'">已取消 · {{ msg.proposal.label }}</template>
+                            <template v-else-if="msg.cardState === 'done'">已执行 · {{ msg.proposal.label }}</template>
+                            <template v-else-if="msg.cardState === 'error'">执行失败 · {{ msg.proposal.label }}</template>
+                            <template v-else>{{ msg.proposal.label }}</template>
+                        </div>
+                        <div class="c-summary">{{ msg.proposal.summary }}</div>
+                        <!-- Impact hint only while pending: after resolution it reads as a live warning. -->
+                        <div v-if="msg.cardState === 'pending'" class="c-impact">影响：{{ msg.proposal.action === 'generate_firmware' ? '将调用 hw2c 生成固件工程并下载 ZIP。' : '将下载当前 hardware.yaml 文件。' }}</div>
+
+                        <template v-if="msg.cardState === 'pending'">
+                            <div class="c-actions">
+                                <button class="btn-confirm" type="button" @click="resolveProposal(msg, 'confirm')">确认执行</button>
+                                <button class="btn-cancel" type="button" @click="resolveProposal(msg, 'cancel')">取消</button>
+                            </div>
+                        </template>
+                        <div v-else class="c-result">
+                            <span v-if="msg.cardState === 'cancelled'" class="state-tag cancelled">已取消</span>
+                            <span v-else-if="msg.cardState === 'done'" class="state-tag done">已执行</span>
+                            <span v-else-if="msg.cardState === 'error'" class="state-tag error">执行失败</span>
+                            <span v-if="msg.cardNote" class="c-note">{{ msg.cardNote }}</span>
+                        </div>
+                    </div>
+                </template>
+            </div>
+
+            <!-- Busy indicator -->
+            <div v-if="busy" class="luigi-msg assistant">
+                <div class="msg-who">Luigi</div>
+                <div class="msg-body typing"><span class="dot"></span><span class="dot"></span><span class="dot"></span></div>
+            </div>
+        </div>
+
+        <!-- Composer: one card — input + buttons share one border -->
+        <div class="luigi-foot">
+            <div class="luigi-composer" :class="{ focused: false }">
+                <textarea
+                    ref="inputRef"
+                    v-model="inputText"
+                    rows="2"
+                    placeholder="问点什么，或说「生成固件」…"
+                    :disabled="busy"
+                    @keydown="onKeydown"
+                ></textarea>
+                <div class="luigi-tools">
+                    <span class="tools-hint">Enter 发送 · Shift+Enter 换行</span>
+                    <button
+                        class="send-btn"
+                        type="button"
+                        :disabled="!canSend"
+                        :class="{ busy: busy }"
+                        aria-label="发送"
+                        @click="send"
+                    >
+                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" class="send-ico" aria-hidden="true">
+                            <path d="M12 19V5M5 12l7-7 7 7" />
+                        </svg>
+                    </button>
+                </div>
+            </div>
+        </div>
+    </aside>
+</template>
+
+<style scoped>
+/* ============ LLM Settings Panel ============ */
+.llm-settings-panel {
+    background: var(--bg-input);
+    border-bottom: 1px solid var(--border);
+    padding: 0.75rem 1rem;
+}
+.settings-header {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    margin-bottom: 0.75rem;
+}
+.settings-header h4 {
+    margin: 0;
+    font-size: 0.9rem;
+    color: var(--text);
+}
+.close-settings {
+    background: none;
+    border: none;
+    font-size: 1.25rem;
+    color: var(--text-dim);
+    cursor: pointer;
+    padding: 0;
+    line-height: 1;
+}
+.close-settings:hover {
+    color: var(--text);
+}
+.settings-body {
+    display: flex;
+    flex-direction: column;
+    gap: 0.75rem;
+}
+.setting-row {
+    display: flex;
+    align-items: center;
+    gap: 0.5rem;
+    font-size: 0.85rem;
+    color: var(--text);
+    cursor: pointer;
+}
+.setting-row input[type="checkbox"] {
+    width: 16px;
+    height: 16px;
+    cursor: pointer;
+}
+.settings-fields {
+    display: flex;
+    flex-direction: column;
+    gap: 0.5rem;
+}
+.setting-field {
+    display: flex;
+    flex-direction: column;
+    gap: 0.25rem;
+    font-size: 0.8rem;
+    color: var(--text-dim);
+}
+.setting-field input[type="text"],
+.setting-field input[type="password"],
+.setting-field select {
+    padding: 0.4rem 0.6rem;
+    background: var(--bg-card);
+    border: 1px solid var(--border);
+    border-radius: 4px;
+    color: var(--text);
+    font-size: 0.8rem;
+}
+.setting-field input[type="range"] {
+    width: 100%;
+}
+.settings-note {
+    font-size: 0.75rem;
+    color: var(--text-dim);
+    margin: 0;
+    line-height: 1.4;
+}
+
+/* ============ Floating FAB ============ */
+.luigi-fab {
+    position: fixed; right: 20px; bottom: 20px; z-index: 55;
+    width: 52px; height: 52px; border-radius: 50%;
+    display: grid; place-items: center;
+    background: var(--bg-card); color: var(--green);
+    border: 1px solid var(--border);
+    cursor: pointer;
+    overflow: visible;
+    transition: background .15s ease, border-color .15s ease;
+}
+.luigi-fab:hover { background: var(--bg-input); border-color: var(--green); }
+.luigi-fab.busy { opacity: .6; cursor: progress; }
+.luigi-fab.hidden { display: none; }
+
+/* ============ Robot avatar (shared by FAB + drawer badge) ============ */
+.luigi-bot {
+    display: block; width: 36px; height: 36px;
+    animation: bot-bob 3.6s ease-in-out infinite;
+}
+.bot-svg { display: block; width: 100%; height: 100%; }
+.bot-svg * { transform-box: fill-box; transform-origin: center; }
+
+.bot-head, .bot-ear, .bot-eye, .bot-mouth, .bot-antenna, .bot-flame {
+    transition: transform .24s cubic-bezier(.34,.8,.3,1), opacity .16s linear;
+}
+
+/* Idle: bob + blink + antenna pulse — three non-commensurate periods */
+@keyframes bot-bob {
+    0%, 100% { transform: translateY(0); }
+    50% { transform: translateY(-1.6px); }
+}
+@keyframes bot-blink {
+    0%, 91%, 100% { transform: scaleY(1); }
+    93.5% { transform: scaleY(.12); }
+}
+@keyframes bot-pulse {
+    0%, 100% { opacity: .45; transform: scale(.8); }
+    50% { opacity: 1; transform: scale(1.15); }
+}
+.bot-eye-dot { animation: bot-blink 5.4s ease-in-out infinite; }
+.bot-antenna-dot { animation: bot-pulse 2.6s ease-in-out infinite; }
+
+.bot-flame { opacity: 0; transform: translateY(-5px) scaleY(.25); }
+
+.luigi-fab:hover .luigi-bot { animation-duration: 1.5s; }
+.luigi-fab:hover .bot-antenna-dot { animation-duration: 1.1s; }
+
+/* ---- Transform: robot → rocket (each part interpolates) ---- */
+.luigi-fab.is-rocket .bot-head { transform: translateY(-1px) scale(.5357, 1.3636); }
+.luigi-fab.is-rocket .bot-ear-l { transform: translate(6px, 10px) rotate(14deg) scale(.92, 1.12); }
+.luigi-fab.is-rocket .bot-ear-r { transform: translate(-6px, 10px) rotate(-14deg) scale(.92, 1.12); }
+.luigi-fab.is-rocket .bot-eye-l { transform: translate(6px, -.9px) scale(1.55); }
+.luigi-fab.is-rocket .bot-eye-r { transform: translate(-6px, -.9px) scale(1.55); }
+.luigi-fab.is-rocket .bot-mouth { opacity: 0; transform: scale(.3); }
+.luigi-fab.is-rocket .bot-antenna { opacity: 0; transform: translateY(-5px); }
+.luigi-fab.is-rocket .bot-eye-dot { animation: none; transform: none; }
+.luigi-fab.is-rocket .bot-flame { opacity: 1; transform: none; animation: bot-flicker .16s steps(2) infinite alternate; }
+
+@keyframes bot-flicker {
+    from { scale: 1 .88; }
+    to { scale: .94 1.06; }
+}
+
+/* ---- Launch: crouch then shoot up with trail ---- */
+@keyframes bot-launch {
+    0% { transform: translateY(0) scale(1); opacity: 1; }
+    16% { transform: translateY(4px) scale(.93, 1.03); opacity: 1; }
+    70% { opacity: .96; }
+    100% { transform: translateY(-78vh) scale(.3) rotate(-8deg); opacity: 0; }
+}
+.luigi-fab.is-launch {
+    animation: bot-launch .58s cubic-bezier(.45, 0, .85, .45) forwards;
+    pointer-events: none;
+}
+
+.luigi-fab::after {
+    content: "";
+    position: absolute; left: 50%; top: 80%;
+    width: 6px; height: 32vh; margin-left: -3px;
+    border-radius: 3px;
+    background: linear-gradient(to bottom,
+        rgba(16, 185, 129, .6) 0%, rgba(16, 185, 129, .24) 34%, rgba(16, 185, 129, 0) 100%);
+    filter: blur(2px);
+    transform: scaleY(0); transform-origin: top center;
+    opacity: 0; pointer-events: none;
+}
+@keyframes bot-trail {
+    0% { transform: scaleY(0); opacity: 0; }
+    25% { transform: scaleY(.45); opacity: .7; }
+    100% { transform: scaleY(1); opacity: 0; }
+}
+.luigi-fab.is-launch::after { animation: bot-trail .58s ease-out forwards; }
+
+/* ---- Landing: reverse, then parts interpolate back to robot ---- */
+@keyframes bot-land {
+    0% { transform: translateY(-72vh) scale(.28); opacity: 0; }
+    55% { opacity: 1; }
+    100% { transform: translateY(0) scale(1); opacity: 1; }
+}
+.luigi-fab.is-landing {
+    animation: bot-land .52s cubic-bezier(.2, .9, .3, 1) both;
+}
+
+/* ============ Drawer ============ */
+.luigi-drawer {
+    position: fixed; right: 20px; bottom: 20px; z-index: 55;
+    width: 400px; max-width: calc(100vw - 40px);
+    height: min(620px, calc(100vh - 40px));
+    display: flex; flex-direction: column;
+    background: var(--bg-card);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    overflow: hidden;
+    transition: width .18s ease, height .18s ease;
+    box-shadow: 0 8px 32px rgba(0, 0, 0, .4);
+}
+.luigi-drawer.expanded {
+    width: min(760px, calc(100vw - 40px));
+    height: calc(100vh - 76px);
+}
+
+/* ---- Header ---- */
+.luigi-head {
+    display: flex; align-items: center; gap: 10px;
+    padding: 10px 12px;
+    border-bottom: 1px solid var(--border);
+}
+.luigi-badge {
+    flex: none; width: 26px; height: 26px; border-radius: 8px;
+    display: grid; place-items: center;
+    background: var(--bg-input); color: var(--green);
+}
+.luigi-badge .luigi-bot { width: 21px; height: 21px; animation: none; }
+.luigi-badge .bot-eye-dot,
+.luigi-badge .bot-antenna-dot { animation: none; }
+
+.luigi-title { display: flex; flex-direction: column; line-height: 1.25; }
+.luigi-title strong { font-size: 13px; font-weight: 600; color: var(--text); }
+.luigi-title span { font-size: 11px; color: var(--text-dim); letter-spacing: .04em; }
+
+.luigi-acts { margin-left: auto; display: flex; gap: 6px; }
+.icon-btn {
+    display: inline-flex; align-items: center; justify-content: center;
+    width: 28px; height: 28px; padding: 0;
+    border: 1px solid transparent; border-radius: 6px;
+    background: transparent; color: var(--text-dim); cursor: pointer;
+    transition: all .15s;
+}
+.icon-btn:hover { color: var(--text); background: var(--bg-input); }
+.icon-btn svg { width: 15px; height: 15px; display: block; }
+.icon-btn.has-new { position: relative; color: var(--green); }
+.icon-btn.has-new::after {
+    content: ""; position: absolute; top: 3px; right: 3px;
+    width: 6px; height: 6px; border-radius: 50%;
+    background: var(--green);
+}
+
+/* ---- Message log ---- */
+.luigi-log {
+    flex: 1; overflow-y: auto;
+    padding: 12px;
+    display: flex; flex-direction: column; gap: 14px;
+}
+.luigi-intro {
+    font-size: 12px; line-height: 1.8; color: var(--text-dim);
+    background: var(--bg-input);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 12px;
+}
+.luigi-intro strong { color: var(--text); }
+.luigi-intro .muted { color: var(--text-dim); opacity: .75; }
+
+/* Sample question chips — empty state should offer one-tap starts, not just text */
+.intro-samples {
+    display: flex; flex-wrap: wrap; gap: 6px;
+    margin-top: 10px;
+}
+.sample-chip {
+    padding: 4px 10px;
+    font: inherit; font-size: 11.5px;
+    color: var(--text-dim);
+    background: var(--bg-card);
+    border: 1px solid var(--border);
+    border-radius: 99px;
+    cursor: pointer;
+    transition: all .15s;
+}
+.sample-chip:hover {
+    color: var(--green);
+    border-color: var(--green);
+    background: rgba(16, 185, 129, .08);
+}
+
+.luigi-msg { display: flex; flex-direction: column; gap: 4px; }
+.msg-who {
+    font-size: 11px; font-weight: 600; color: var(--text-dim);
+    display: flex; align-items: baseline; gap: 6px;
+}
+.msg-time { font-weight: 400; font-size: 10px; opacity: .7; font-variant-numeric: tabular-nums; }
+.msg-body {
+    font-size: 13px; line-height: 1.7; color: var(--text);
+    white-space: pre-wrap; word-break: break-word;
+    background: var(--bg-input);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 9px 11px;
+    max-width: 92%;
+}
+/* Assistant replies get a slightly brighter text color than dim labels —
+   13px --text-dim on --bg-input is below comfortable reading contrast. */
+.luigi-msg.assistant .msg-body { color: #e8edf4; }
+.luigi-msg.user .msg-body {
+    align-self: flex-end;
+    background: rgba(59, 130, 246, .12);
+    border-color: rgba(59, 130, 246, .35);
+}
+.luigi-msg.assistant .msg-body { align-self: flex-start; }
+
+/* Typing indicator */
+.msg-body.typing { display: flex; gap: 4px; padding: 12px 14px; }
+.msg-body.typing .dot {
+    width: 6px; height: 6px; border-radius: 50%;
+    background: var(--text-dim);
+    animation: typing-bounce 1.2s ease-in-out infinite;
+}
+.msg-body.typing .dot:nth-child(2) { animation-delay: .15s; }
+.msg-body.typing .dot:nth-child(3) { animation-delay: .3s; }
+@keyframes typing-bounce {
+    0%, 60%, 100% { transform: translateY(0); opacity: .4; }
+    30% { transform: translateY(-4px); opacity: 1; }
+}
+
+/* ---- Notice cards (errors / hints — not Luigi's words) ---- */
+.luigi-msg.notice {
+    align-self: stretch;
+    padding: 9px 11px 10px;
+    border: 1px solid var(--border);
+    border-left: 3px solid var(--text-dim);
+    border-radius: 8px;
+    background: var(--bg-input);
+}
+.luigi-msg.notice.err { border-left-color: var(--red); background: rgba(239, 68, 68, .08); }
+.luigi-msg.notice.ok { border-left-color: var(--green); background: rgba(16, 185, 129, .08); }
+.n-head {
+    display: flex; align-items: center; gap: 6px;
+    margin-bottom: 4px;
+    font-size: 11px; font-weight: 600; color: var(--text-dim);
+}
+.luigi-msg.notice.err .n-head { color: #f87171; }
+.n-ico { width: 13px; height: 13px; }
+.n-time { margin-left: auto; font-weight: 400; font-variant-numeric: tabular-nums; opacity: .7; }
+.n-body {
+    font-size: 12.5px; line-height: 1.75; color: var(--text-dim);
+    white-space: pre-wrap; word-break: break-word;
+}
+.luigi-msg.notice.err .n-body { color: #f87171; }
+.n-count { margin-top: 4px; font-size: 11px; color: var(--text-dim); opacity: .7; }
+
+/* ---- Confirmation card ---- */
+.luigi-card {
+    align-self: stretch;
+    margin-top: 6px;
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    background: var(--bg-input);
+    padding: 12px;
+    display: flex; flex-direction: column; gap: 8px;
+}
+.luigi-card.pending { border-color: var(--orange); }
+.c-title { font-size: 13px; font-weight: 700; color: var(--text); }
+.c-summary { font-size: 12.5px; line-height: 1.7; color: var(--text-dim); }
+.c-impact {
+    font-size: 11.5px; color: var(--orange);
+    padding: 6px 8px; border-radius: 6px;
+    background: rgba(245, 158, 11, .1);
+    border: 1px solid rgba(245, 158, 11, .3);
+}
+.c-actions { display: flex; gap: 8px; margin-top: 4px; }
+.btn-confirm {
+    padding: 6px 14px; border: 0; border-radius: 6px;
+    background: var(--green); color: #fff;
+    font-size: 12px; font-weight: 600; cursor: pointer;
+    transition: background .15s;
+}
+.btn-confirm:hover { background: #059669; }
+.btn-cancel {
+    padding: 6px 14px; border: 1px solid var(--border); border-radius: 6px;
+    background: transparent; color: var(--text-dim);
+    font-size: 12px; font-weight: 600; cursor: pointer;
+    transition: all .15s;
+}
+.btn-cancel:hover { border-color: var(--red); color: var(--red); }
+.c-result { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.state-tag {
+    font-size: 11px; font-weight: 700; padding: 2px 8px; border-radius: 99px;
+}
+.state-tag.cancelled { background: rgba(136, 153, 170, .15); color: var(--text-dim); }
+.state-tag.done { background: rgba(16, 185, 129, .15); color: var(--green); }
+.state-tag.error { background: rgba(239, 68, 68, .15); color: var(--red); }
+.c-note { font-size: 11.5px; color: var(--text-dim); }
+
+/* ---- Composer: one card, input + buttons share one border ---- */
+.luigi-foot {
+    padding: 10px 12px 12px;
+    border-top: 1px solid var(--border);
+}
+.luigi-composer {
+    display: flex; flex-direction: column;
+    padding: 8px 8px 7px;
+    border: 1px solid var(--border);
+    border-radius: 16px;
+    background: var(--bg-card);
+    transition: border-color .15s ease, box-shadow .15s ease;
+}
+/* Focus lights the OUTER frame only — inner textarea clears its own border/shadow */
+.luigi-composer:focus-within {
+    border-color: var(--green);
+    box-shadow: 0 0 0 3px rgba(16, 185, 129, .15);
+}
+.luigi-composer textarea {
+    width: 100%; min-height: 64px; resize: none;
+    padding: 8px 8px 4px;
+    font: inherit; font-size: 13px; line-height: 1.6; color: var(--text);
+    background: transparent;
+    border: 0; border-radius: 8px; box-shadow: none; outline: none;
+    appearance: none;
+    overflow-y: hidden;
+}
+.luigi-composer textarea:focus,
+.luigi-composer textarea:focus-visible {
+    outline: none; border: 0; box-shadow: none; background: transparent;
+}
+.luigi-composer textarea::placeholder { color: var(--text-dim); opacity: .7; }
+.luigi-composer textarea:disabled { opacity: .6; }
+
+.luigi-tools { display: flex; align-items: center; gap: 2px; padding-top: 4px; }
+.tools-hint {
+    font-size: 10.5px; color: var(--text-dim); opacity: .6;
+    margin-left: 4px;
+}
+.send-btn {
+    display: inline-flex; align-items: center; justify-content: center;
+    width: 30px; height: 30px; flex: none;
+    margin-left: auto; padding: 0;
+    border: 0; border-radius: 50%;
+    background: var(--green); color: #fff; cursor: pointer;
+    transition: background .15s ease, opacity .15s ease;
+}
+.send-btn:hover:not(:disabled) { background: #059669; }
+/* Empty input → greyed out, not hidden: fixed position avoids "where did the button go" */
+.send-btn:disabled { background: var(--border); color: var(--text-dim); cursor: not-allowed; }
+.send-btn.busy { opacity: .6; cursor: progress; }
+.send-ico { width: 16px; height: 16px; }
+
+/* ---- Narrow screens: full-screen drawer ---- */
+@media (max-width: 720px) {
+    .luigi-drawer,
+    .luigi-drawer.expanded {
+        right: 0; bottom: 0; left: 0; top: 0;
+        width: 100%; max-width: none; height: 100%;
+        border-radius: 0; border: none;
+    }
+    .luigi-fab { right: 14px; bottom: 14px; }
+}
+
+/* ---- Reduced motion: skip all animations ---- */
+@media (prefers-reduced-motion: reduce) {
+    .luigi-bot, .bot-eye-dot, .bot-antenna-dot, .bot-flame { animation: none !important; }
+    .luigi-fab.is-launch, .luigi-fab.is-landing { animation: none !important; }
+    .luigi-fab.is-launch::after { animation: none !important; opacity: 0; }
+    .luigi-drawer { transition: none; }
+    .msg-body.typing .dot { animation: none; }
+}
+</style>

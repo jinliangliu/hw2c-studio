@@ -18,7 +18,7 @@ jobs:
         working-directory: .
 
     steps:
-      - name: Checkout hw2c-web
+      - name: Checkout HW2C Studio
         uses: actions/checkout@v4
 
       - name: Checkout hw2c core

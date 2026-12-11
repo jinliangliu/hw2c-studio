@@ -1,4 +1,4 @@
-/** API client for hw2c-web backend. */
+/** API client for HW2C Studio backend. */
 
 export interface ParseResponse {
     status: string
@@ -153,7 +153,54 @@ export interface ClockConfig {
     freertos_tick: FreeRtosTickConfig
 }
 
+/** --- Engine health check --- */
+export interface EngineHealth {
+    ok: boolean
+    hw2c: {
+        exists: boolean
+        path: string
+        is_git: boolean
+        version: string | null
+        error?: string
+        warning?: string
+    }
+    python: {
+        version: string
+        meets_minimum: boolean
+        error?: string
+    }
+    toolchain: {
+        complete: boolean
+        found: string[]
+        missing: string[]
+        error?: string
+    }
+    optional: {
+        found: string[]
+        missing: string[]
+    }
+    missing: string[]
+    install_guide: {
+        hw2c: { url: string; commands: string[] }
+        python: { url: string; note: string }
+        toolchain: {
+            'arm-none-eabi': { url: string; note: string }
+            cmake: { url: string; note: string }
+            ninja: { url: string; note: string }
+        }
+    }
+}
+
 const BASE = '/api'
+
+export async function checkEngineHealth(): Promise<EngineHealth> {
+    const resp = await fetch(`${BASE}/health`)
+    if (!resp.ok) {
+        throw new Error(`Health check failed (${resp.status})`)
+    }
+    const data = await resp.json()
+    return data.engine
+}
 
 export async function uploadNetlist(
     netlistFile: File,

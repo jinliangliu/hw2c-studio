@@ -1,6 +1,6 @@
-# hw2c-web
+# HW2C Studio
 
-**Visual Configuration Frontend for hw2c** -- Upload EDA design files, preview the MCU package, orchestrate FreeRTOS tasks and HW/SW bindings, and generate embedded firmware with one click.
+**Visual Configuration Frontend for hw2c** -- Upload EDA design files, preview the MCU package, orchestrate FreeRTOS tasks and HW/SW bindings, and generate embedded firmware with one click. Built-in assistant **Luigi** for natural-language configuration help.
 
 [![Vue](https://img.shields.io/badge/Vue-3.5-blue.svg)](https://vuejs.org)
 [![FastAPI](https://img.shields.io/badge/FastAPI-0.115-teal.svg)](https://fastapi.tiangolo.com)
@@ -88,7 +88,7 @@ flowchart LR
   ```
   your-workspace/
   ├── hw2c/           # Core SDK
-  └── hw2c-web/       # This repo
+  └── hw2c-studio/     # This repo (HW2C Studio)
   ```
 
 ### 1. Start Backend
@@ -122,7 +122,7 @@ Open `http://localhost:5173` in your browser.
 
 ## Deployment Model
 
-hw2c-web is a local/self-hosted technical tool. Run the FastAPI backend and
+HW2C Studio is a local/self-hosted technical tool. Run the FastAPI backend and
 Vite frontend together; the backend must have access to an hw2c checkout and
 its vendored submodules.
 
@@ -261,7 +261,7 @@ routing:
 ## Directory Structure
 
 ```
-hw2c-web
+hw2c-studio (HW2C Studio)
 ├── backend/
 │   ├── app.py              # FastAPI entry point
 │   ├── schemas.py          # Pydantic request/response models

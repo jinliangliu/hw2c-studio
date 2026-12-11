@@ -1,4 +1,4 @@
-"""End-to-end regression test for hw2c-web.
+"""End-to-end regression test for HW2C Studio (hw2c-studio).
 
 Verifies the highest-value contract: a real EDA netlist/BOM can be parsed
 through the FastAPI backend and the returned six-layer YAML can be passed

@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { ref, computed, onMounted, onUnmounted } from 'vue'
-import type { ParseResponse } from './api'
-import { uploadNetlist, generateFirmware } from './api'
+import type { ParseResponse, EngineHealth } from './api'
+import { uploadNetlist, generateFirmware, checkEngineHealth } from './api'
 import { useHardwareModel } from './composables/useHardwareModel'
 import { useTaskModel } from './composables/useTaskModel'
 import type { AppTaskModel } from './composables/useTaskModel'
@@ -21,6 +21,8 @@ import StateMachineEditor from './components/StateMachineEditor.vue'
 import SleepConfig from './components/SleepConfig.vue'
 import YamlEditor from './components/YamlEditor.vue'
 import PdfViewer from './components/PdfViewer.vue'
+import LuigiPanel from './components/LuigiPanel.vue'
+import MarketplacePanel from './components/MarketplacePanel.vue'
 import { validate, type PinAssignment } from './composables/ConstraintEngine'
 import { getMcuDocUrls } from './composables/useMcudoc'
 
@@ -37,6 +39,57 @@ const pubsubYamlRef     = ref('')
 const selectedPeriIdx = ref(-1)
 const generating    = ref(false)
 const genError      = ref('')
+
+// ---- Engine health ----
+const engineHealth = ref<EngineHealth | null>(null)
+const showEngineGuide = ref(false)
+
+async function loadEngineHealth() {
+    try {
+        engineHealth.value = await checkEngineHealth()
+    } catch (e) {
+        console.error('Engine health check failed:', e)
+    }
+}
+
+function toggleEngineGuide() {
+    showEngineGuide.value = !showEngineGuide.value
+}
+
+// ---- Marketplace ----
+const showMarketplace = ref(false)
+
+function toggleMarketplace() {
+    showMarketplace.value = !showMarketplace.value
+}
+
+function handleLoadPlugin(payload: { name: string; layers: Record<string, string> }) {
+    // Merge plugin layers into workspace
+    const { layers } = payload
+    if (layers.hardware) {
+        hardwareYamlRef.value = layers.hardware
+    }
+    if (layers.task) {
+        taskYamlRef.value = layers.task
+    }
+    if (layers.components) {
+        componentsYamlRef.value = layers.components
+    }
+    if (layers.bind) {
+        bindYamlRef.value = layers.bind
+    }
+    if (layers.params) {
+        paramsYamlRef.value = layers.params
+    }
+    if (layers.pubsub) {
+        pubsubYamlRef.value = layers.pubsub
+    }
+    showMarketplace.value = false
+    // Reload models from YAML
+    loadHw(hardwareYamlRef.value)
+    loadTask(taskYamlRef.value)
+    loadBind(bindYamlRef.value)
+}
 
 /** Active tab: 0=Hardware, 1=Tasks, 2=Bind, 3=Behavior, 4=YAML */
 const activeTab = ref<'chip' | 'clock' | 'bank' | 'tasks' | 'bind' | 'behavior' | 'yaml'>('chip')
@@ -152,7 +205,10 @@ function onKeydown(e: KeyboardEvent) {
     }
 }
 
-onMounted(() => window.addEventListener('keydown', onKeydown))
+onMounted(() => {
+    window.addEventListener('keydown', onKeydown)
+    loadEngineHealth()
+})
 onUnmounted(() => window.removeEventListener('keydown', onKeydown))
 
 // ---- Handlers ----
@@ -359,18 +415,114 @@ function handleUpdateClock(partial: Record<string, unknown>) {
 function handleUpdateFlashPartitions(partitions: import('./composables/useHardwareModel').FlashPartition[]) {
     writeFlashPartitions(partitions)
 }
+
+// ---- Luigi assistant bridge ----
+/** Build a read-only workspace snapshot for Luigi (assistant reads, never writes). */
+function luigiWorkspace() {
+    return {
+        mcu: results.value ? { ...hwModel.mcu } : null,
+        pins: viewPins.value.map(p => ({ id: p.id, function: p.function, af: p.af })),
+        peripherals: viewPeripherals.value.map(p => ({ name: p.name, type: p.type, bus: p.bus })),
+        tasks: viewTasks.value.map(t => ({ name: t.name, priority: t.priority, stack_size: t.stack_size })),
+        event_task: taskModel.event_task ? { ...taskModel.event_task } : null,
+        project: { ...taskModel.project },
+        interrupts: bindModel.interrupt.map(i => ({ ...i })),
+        routings: bindModel.routing.map(r => ({ ...r })),
+        peripheral_assign: bindModel.peripheral_assign.map(p => ({ ...p })),
+        clock: hwModel.clock ? JSON.parse(JSON.stringify(hwModel.clock)) : null,
+        flash_partitions: hwModel.flash_partitions.map(p => ({ ...p })),
+        behavior: taskModel.behavior ? JSON.parse(JSON.stringify(taskModel.behavior)) : null,
+        validation_issues: validationResult.value.issues.map(i => ({
+            severity: i.severity,
+            message: i.message,
+            pins: i.pins,
+        })),
+        has_yaml: !!hardwareYamlRef.value,
+    }
+}
+
+/** Luigi-proposed action: generate firmware (runs only after user confirms the card). */
+async function luigiGenerate() {
+    await handleGenerate()
+}
+
+/** Luigi-proposed action: download hardware.yaml (runs only after user confirms the card). */
+function luigiDownloadYaml() {
+    downloadYaml()
+}
+
+/** Luigi-proposed action: compile project (runs only after user confirms the card). */
+async function luigiCompile() {
+    // For now, compile is similar to generate but doesn't download ZIP
+    // In the future, this could call a separate /api/compile endpoint
+    await handleGenerate()
+}
+
+/** Luigi-proposed action: flash firmware (runs only after user confirms the card). */
+async function luigiFlash() {
+    // Flashing requires hardware connection and pyOCD
+    // For now, show a notice that this feature requires additional setup
+    alert('烧录功能需要本地连接调试器（ST-Link/DAPLink）并安装 pyOCD。\n\n请确保：\n1. 目标板已连接\n2. 调试器驱动已安装\n3. 设置环境变量 HW2C_ENABLE_FLASH=1\n\n烧录将在后续版本中完整实现。')
+}
 </script>
 
 <template>
     <div class="app-shell">
         <!-- Header -->
         <header class="header">
-            <h1>hw2c web</h1>
+            <h1>HW2C Studio</h1>
             <span class="badge">BETA</span>
             <span class="header-sub">Hardware-to-Code Visual Parser</span>
             <span class="header-spacer"></span>
+            <!-- Debug button (placeholder) -->
+            <button class="debug-btn" disabled title="在线调试（即将开放）">
+                🐛 Debug
+            </button>
+            <!-- Marketplace button -->
+            <button class="marketplace-btn" @click="toggleMarketplace" title="Plugin Marketplace">
+                📦 Plugins
+            </button>
+            <!-- Engine status badge -->
+            <span
+                v-if="engineHealth"
+                class="engine-badge"
+                :class="{ 'engine-ok': engineHealth.ok, 'engine-missing': !engineHealth.ok }"
+                @click="toggleEngineGuide"
+                :title="engineHealth.ok ? 'Engine ready' : 'Engine missing: ' + engineHealth.missing.join(', ')"
+            >
+                <span class="engine-dot"></span>
+                {{ engineHealth.ok ? 'Engine Ready' : 'Engine Missing' }}
+            </span>
             <span class="shortcuts-hint">Ctrl+S YAML &middot; Ctrl+G Generate</span>
         </header>
+
+        <!-- Marketplace panel -->
+        <div v-if="showMarketplace" class="marketplace-overlay" @click.self="toggleMarketplace">
+            <MarketplacePanel @load-plugin="handleLoadPlugin" />
+        </div>
+
+        <!-- Engine guide card -->
+        <div v-if="showEngineGuide && engineHealth && !engineHealth.ok" class="engine-guide-card">
+            <div class="guide-header">
+                <h3>Engine Setup Required</h3>
+                <button class="guide-close" @click="showEngineGuide = false">&times;</button>
+            </div>
+            <p class="guide-desc">HW2C Studio requires the hw2c engine and toolchain to generate firmware.</p>
+            <div class="guide-missing">
+                <strong>Missing:</strong> {{ engineHealth.missing.join(', ') }}
+            </div>
+            <div class="guide-commands">
+                <h4>Installation Commands:</h4>
+                <pre><code>git clone https://github.com/jinliangliu/hw2c.git
+cd hw2c && pip install -e .</code></pre>
+                <p class="guide-note">
+                    <a :href="engineHealth.install_guide.hw2c.url" target="_blank">hw2c repository</a> ·
+                    <a :href="engineHealth.install_guide.toolchain['arm-none-eabi'].url" target="_blank">ARM GCC</a> ·
+                    <a :href="engineHealth.install_guide.toolchain.cmake.url" target="_blank">CMake</a> ·
+                    <a :href="engineHealth.install_guide.toolchain.ninja.url" target="_blank">Ninja</a>
+                </p>
+            </div>
+        </div>
 
         <!-- Main: two-column layout -->
         <main class="main">
@@ -677,7 +829,7 @@ function handleUpdateFlashPartitions(partitions: import('./composables/useHardwa
             <!-- Empty state -->
             <div class="empty-state" v-if="!results && !loading">
                 <div class="empty-state-inner">
-                    <h2>Welcome to hw2c web</h2>
+                    <h2>Welcome to HW2C Studio</h2>
                     <p>Drop your EasyEDA Pro netlist (<code>.enet</code>) and BOM (<code>.csv</code>)</p>
                     <p class="dim">Parse &rarr; Hardware &rarr; Tasks &rarr; Bind &rarr; Generate</p>
                 </div>
@@ -700,6 +852,15 @@ function handleUpdateFlashPartitions(partitions: import('./composables/useHardwa
             :reference-manual-url="dsUrls.reference_manual_url"
             @close="showDatasheet = false"
         />
+
+        <!-- Luigi: built-in assistant (floating robot + drawer) -->
+        <LuigiPanel
+            :workspace="luigiWorkspace"
+            :on-generate="luigiGenerate"
+            :on-download-yaml="luigiDownloadYaml"
+            :on-compile="luigiCompile"
+            :on-flash="luigiFlash"
+        />
     </div>
 </template>
 
@@ -707,6 +868,181 @@ function handleUpdateFlashPartitions(partitions: import('./composables/useHardwa
 .app-shell { display: flex; flex-direction: column; min-height: 100vh; }
 .header-sub { font-size: 0.8rem; color: var(--text-dim); }
 .header-spacer { flex: 1; }
+
+/* ---- Engine status badge ---- */
+.engine-badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.4rem;
+    padding: 0.25rem 0.6rem;
+    border-radius: 12px;
+    font-size: 0.75rem;
+    font-weight: 500;
+    cursor: pointer;
+    transition: all 0.2s;
+}
+.engine-badge.engine-ok {
+    background: rgba(16, 185, 129, 0.15);
+    color: var(--green);
+    border: 1px solid rgba(16, 185, 129, 0.3);
+}
+.engine-badge.engine-missing {
+    background: rgba(239, 68, 68, 0.15);
+    color: #ef4444;
+    border: 1px solid rgba(239, 68, 68, 0.3);
+}
+.engine-badge:hover {
+    transform: scale(1.05);
+}
+.engine-dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: currentColor;
+    animation: pulse 2s infinite;
+}
+@keyframes pulse {
+    0%, 100% { opacity: 1; }
+    50% { opacity: 0.5; }
+}
+
+/* ---- Engine guide card ---- */
+.engine-guide-card {
+    position: fixed;
+    top: 60px;
+    right: 1rem;
+    width: 420px;
+    max-height: 80vh;
+    overflow-y: auto;
+    background: var(--bg-card);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.3);
+    z-index: 1000;
+    padding: 1rem;
+}
+.guide-header {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    margin-bottom: 0.75rem;
+}
+.guide-header h3 {
+    margin: 0;
+    font-size: 1rem;
+    color: var(--text);
+}
+.guide-close {
+    background: none;
+    border: none;
+    font-size: 1.5rem;
+    color: var(--text-dim);
+    cursor: pointer;
+    padding: 0;
+    line-height: 1;
+}
+.guide-close:hover {
+    color: var(--text);
+}
+.guide-desc {
+    font-size: 0.85rem;
+    color: var(--text-dim);
+    margin: 0 0 0.75rem 0;
+}
+.guide-missing {
+    background: rgba(239, 68, 68, 0.1);
+    border: 1px solid rgba(239, 68, 68, 0.3);
+    border-radius: 4px;
+    padding: 0.5rem;
+    margin-bottom: 0.75rem;
+    font-size: 0.8rem;
+    color: #ef4444;
+}
+.guide-commands h4 {
+    margin: 0 0 0.5rem 0;
+    font-size: 0.85rem;
+    color: var(--text);
+}
+.guide-commands pre {
+    background: var(--bg-input);
+    border: 1px solid var(--border);
+    border-radius: 4px;
+    padding: 0.75rem;
+    overflow-x: auto;
+    margin: 0 0 0.75rem 0;
+}
+.guide-commands code {
+    font-family: 'Consolas', 'Monaco', monospace;
+    font-size: 0.75rem;
+    color: var(--text);
+}
+.guide-note {
+    font-size: 0.75rem;
+    color: var(--text-dim);
+    margin: 0;
+}
+.guide-note a {
+    color: var(--accent);
+    text-decoration: none;
+}
+.guide-note a:hover {
+    text-decoration: underline;
+}
+
+/* ---- Marketplace button ---- */
+.marketplace-btn {
+    padding: 0.3rem 0.8rem;
+    background: var(--bg-input);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    color: var(--text);
+    cursor: pointer;
+    font-size: 0.8rem;
+    transition: all 0.2s;
+    margin-right: 0.5rem;
+}
+.marketplace-btn:hover {
+    background: var(--bg-hover);
+    border-color: var(--accent);
+}
+
+/* ---- Debug button (placeholder) ---- */
+.debug-btn {
+    padding: 0.3rem 0.8rem;
+    background: var(--bg-input);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    color: var(--text-dim);
+    font-size: 0.8rem;
+    margin-right: 0.5rem;
+    cursor: not-allowed;
+    opacity: 0.5;
+}
+
+/* ---- Marketplace overlay ---- */
+.marketplace-overlay {
+    position: fixed;
+    top: 0;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    background: rgba(0, 0, 0, 0.5);
+    z-index: 1500;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 2rem;
+    overflow-y: auto;
+}
+
+.marketplace-overlay > * {
+    background: var(--bg-card);
+    border-radius: 8px;
+    max-width: 1200px;
+    width: 100%;
+    max-height: 90vh;
+    overflow-y: auto;
+}
 
 /* ---- MCU chip clickable ---- */
 .mcu-chip {

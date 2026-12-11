@@ -1,4 +1,4 @@
-"""hw2c-web FastAPI backend entry point.
+"""HW2C Studio (hw2c-studio) FastAPI backend entry point.
 
 Start: cd web/backend && uvicorn app:app --reload --port 8000
 """
@@ -18,10 +18,14 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from routes.parse import router as parse_router
 from routes.generate import router as generate_router
+from routes.assistant import router as assistant_router
+from routes.marketplace import router as marketplace_router
+from routes.debug import router as debug_router
+from services.engine_health_service import get_engine_health
 
 app = FastAPI(
-    title="hw2c-web",
-    description="Web UI for hw2c — parse EDA netlist/BOM, preview hardware model",
+    title="HW2C Studio",
+    description="Web UI for hw2c — parse EDA netlist/BOM, preview hardware model, built-in assistant Luigi",
     version="0.1.0",
 )
 
@@ -36,11 +40,20 @@ app.add_middleware(
 
 app.include_router(parse_router)
 app.include_router(generate_router)
+app.include_router(assistant_router)
+app.include_router(marketplace_router)
+app.include_router(debug_router)
 
 
 @app.get("/api/health")
 async def health():
-    return {"status": "ok", "service": "hw2c-web"}
+    """Health check endpoint with engine status."""
+    engine_health = get_engine_health()
+    return {
+        "status": "ok",
+        "service": "hw2c-studio",
+        "engine": engine_health,
+    }
 
 
 def main():

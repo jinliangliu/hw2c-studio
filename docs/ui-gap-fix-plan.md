@@ -1,6 +1,6 @@
-# UI Gap Fix Plan: hw2c-web 前端交互能力补全
+# UI Gap Fix Plan: HW2C Studio 前端交互能力补全
 
-> 状态：规划中 | 仓库：hw2c-web | 依赖：hw2c parser/generator 已就绪
+> 状态：规划中 | 仓库：hw2c-studio | 依赖：hw2c parser/generator 已就绪
 
 ## 背景
 

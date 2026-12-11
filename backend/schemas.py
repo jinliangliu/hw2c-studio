@@ -1,4 +1,4 @@
-"""Pydantic models for hw2c-web API request/response."""
+"""Pydantic models for HW2C Studio API request/response."""
 from typing import List, Optional, Dict
 from pydantic import BaseModel, Field
 
