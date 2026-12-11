@@ -21,6 +21,7 @@ from routes.generate import router as generate_router
 from routes.assistant import router as assistant_router
 from routes.marketplace import router as marketplace_router
 from routes.debug import router as debug_router
+from routes.build import router as build_router
 from services.engine_health_service import get_engine_health
 
 app = FastAPI(
@@ -43,6 +44,7 @@ app.include_router(generate_router)
 app.include_router(assistant_router)
 app.include_router(marketplace_router)
 app.include_router(debug_router)
+app.include_router(build_router)
 
 
 @app.get("/api/health")

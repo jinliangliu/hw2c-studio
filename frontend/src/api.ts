@@ -249,3 +249,98 @@ export async function generateFirmware(
     }
     return resp.blob()
 }
+
+/** --- Async build (compile without ZIP download) --- */
+export interface BuildStatus {
+    request_id: string
+    status: 'queued' | 'running' | 'succeeded' | 'failed' | 'cancelled'
+    progress: number
+    compile_check: 'passed' | 'failed' | 'skipped'
+    artifact_manifest: { name: string; size: number; sha256: string }[]
+    warnings: string[]
+    issues: { code: string; message: string }[]
+}
+
+export interface FlashPlan {
+    ok: boolean
+    dry_run: boolean
+    request_id: string
+    artifact: string
+    slot: string
+    target: string
+    address: number
+    size: number
+    sha256: string
+    reset_handler: string
+    region: string
+}
+
+export async function submitBuild(
+    hardwareYaml: string,
+    taskYaml = '',
+    componentsYaml = '',
+    bindYaml = '',
+    paramsYaml = '',
+    pubsubYaml = '',
+    projectName = 'firmware',
+): Promise<{ request_id: string; status: string }> {
+    const resp = await fetch(`${BASE}/build`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+            hardware_yaml: hardwareYaml,
+            task_yaml: taskYaml,
+            components_yaml: componentsYaml,
+            bind_yaml: bindYaml,
+            params_yaml: paramsYaml,
+            pubsub_yaml: pubsubYaml,
+            project_name: projectName,
+        }),
+    })
+    if (!resp.ok) {
+        const text = await resp.text()
+        throw new Error(`Build submit failed (${resp.status}): ${text}`)
+    }
+    return resp.json()
+}
+
+export async function getBuildStatus(requestId: string): Promise<BuildStatus> {
+    const resp = await fetch(`${BASE}/build/${requestId}`)
+    if (!resp.ok) {
+        const text = await resp.text()
+        throw new Error(`Build status failed (${resp.status}): ${text}`)
+    }
+    return resp.json()
+}
+
+/** Dry-run flash plan: resolve image to verified address, no hardware I/O. */
+export async function flashPlan(requestId: string, artifact: string, slot = ''): Promise<FlashPlan> {
+    const resp = await fetch(`${BASE}/flash/plan`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ request_id: requestId, artifact, slot }),
+    })
+    if (!resp.ok) {
+        const text = await resp.text()
+        throw new Error(`Flash plan failed (${resp.status}): ${text}`)
+    }
+    return resp.json()
+}
+
+/** Execute flash write. Backend requires confirm=true (literal boolean). */
+export async function flashWrite(
+    requestId: string,
+    artifact: string,
+    slot = '',
+): Promise<Record<string, unknown>> {
+    const resp = await fetch(`${BASE}/flash`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ request_id: requestId, artifact, slot, confirm: true }),
+    })
+    if (!resp.ok) {
+        const text = await resp.text()
+        throw new Error(`Flash failed (${resp.status}): ${text}`)
+    }
+    return resp.json()
+}

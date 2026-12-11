@@ -117,7 +117,57 @@ function toggleSettings() {
     showSettings.value = !showSettings.value
     if (showSettings.value) {
         loadLLMConfig()
+        refreshServerConfig()
     }
+}
+
+// ---- Server-side config (memory-only on backend; key is write-only) ----
+const serverConfig = ref<{
+    enabled: boolean; provider: string; model: string; source: string; has_api_key: boolean
+} | null>(null)
+const serverMsg = ref('')
+
+async function refreshServerConfig() {
+    try {
+        const resp = await fetch('/api/assistant/config')
+        if (resp.ok) serverConfig.value = await resp.json()
+    } catch { /* backend offline — local config still usable */ }
+}
+
+/** Push the current local config to the server (key sent once, never returned). */
+async function pushToServer() {
+    serverMsg.value = ''
+    try {
+        const resp = await fetch('/api/assistant/config', {
+            method: 'PUT',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+                enabled: llmConfig.value.enabled,
+                provider: llmConfig.value.provider,
+                model: llmConfig.value.model,
+                api_key: llmConfig.value.api_key,
+                base_url: llmConfig.value.base_url,
+                temperature: llmConfig.value.temperature,
+                max_tokens: llmConfig.value.max_tokens,
+            }),
+        })
+        if (!resp.ok) throw new Error(`HTTP ${resp.status}`)
+        serverConfig.value = await resp.json()
+        serverMsg.value = '已保存到服务端（重启后端后失效，Ollama 等本地服务无需 key 时可免填）'
+    } catch (e) {
+        serverMsg.value = `保存失败：${e instanceof Error ? e.message : String(e)}`
+    }
+}
+
+async function clearServerConfig() {
+    serverMsg.value = ''
+    try {
+        const resp = await fetch('/api/assistant/config', { method: 'DELETE' })
+        if (resp.ok) {
+            serverConfig.value = await resp.json()
+            serverMsg.value = '服务端配置已清除'
+        }
+    } catch { /* ignore */ }
 }
 
 const logRef = ref<HTMLElement | null>(null)
@@ -616,9 +666,18 @@ defineExpose({ open: openPanel, close: closePanel })
                         <span>Temperature: {{ llmConfig.temperature }}</span>
                         <input type="range" min="0" max="2" step="0.1" v-model.number="llmConfig.temperature" @change="saveLLMConfig" />
                     </label>
+                    <div class="server-config-row">
+                        <button class="server-btn" type="button" @click="pushToServer">保存到服务端</button>
+                        <button class="server-btn" type="button" @click="clearServerConfig">清除服务端配置</button>
+                    </div>
+                    <p v-if="serverConfig" class="server-status">
+                        服务端：<template v-if="serverConfig.source === 'env'">环境变量注入</template><template v-else-if="serverConfig.model">{{ serverConfig.provider }} / {{ serverConfig.model }}<template v-if="serverConfig.has_api_key">（key 已存）</template></template><template v-else>未配置</template>
+                    </p>
+                    <p v-if="serverMsg" class="settings-note">{{ serverMsg }}</p>
                     <p class="settings-note">
-                        LLM mode uses natural language understanding for better responses.
-                        API key is stored locally in your browser.
+                        LLM 模式使用自然语言理解获得更自然的回答。
+                        「保存到服务端」后 API key 仅存于后端内存（重启失效），无需每次请求携带；
+                        仅本地保存则每次请求随消息发送。
                     </p>
                 </div>
             </div>
@@ -816,6 +875,27 @@ defineExpose({ open: openPanel, close: closePanel })
     color: var(--text-dim);
     margin: 0;
     line-height: 1.4;
+}
+.server-config-row {
+    display: flex;
+    gap: 0.5rem;
+}
+.server-btn {
+    padding: 0.3rem 0.7rem;
+    background: var(--bg-card);
+    border: 1px solid var(--border);
+    border-radius: 4px;
+    color: var(--text);
+    cursor: pointer;
+    font-size: 0.75rem;
+}
+.server-btn:hover {
+    border-color: var(--accent);
+}
+.server-status {
+    font-size: 0.75rem;
+    color: var(--green);
+    margin: 0;
 }
 
 /* ============ Floating FAB ============ */

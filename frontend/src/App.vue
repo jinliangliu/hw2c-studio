@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { ref, computed, onMounted, onUnmounted } from 'vue'
 import type { ParseResponse, EngineHealth } from './api'
-import { uploadNetlist, generateFirmware, checkEngineHealth } from './api'
+import { uploadNetlist, generateFirmware, checkEngineHealth, submitBuild, getBuildStatus, flashPlan, flashWrite } from './api'
 import { useHardwareModel } from './composables/useHardwareModel'
 import { useTaskModel } from './composables/useTaskModel'
 import type { AppTaskModel } from './composables/useTaskModel'
@@ -58,6 +58,9 @@ function toggleEngineGuide() {
 
 // ---- Marketplace ----
 const showMarketplace = ref(false)
+
+/** Request id of the most recent successful async build (for Luigi flash). */
+const lastBuildRequestId = ref<string | null>(null)
 
 function toggleMarketplace() {
     showMarketplace.value = !showMarketplace.value
@@ -451,18 +454,62 @@ function luigiDownloadYaml() {
     downloadYaml()
 }
 
-/** Luigi-proposed action: compile project (runs only after user confirms the card). */
+/** Luigi-proposed action: compile project (runs only after user confirms the card).
+ *  Uses the async /api/build pipeline: submit → poll → report compile_check. */
 async function luigiCompile() {
-    // For now, compile is similar to generate but doesn't download ZIP
-    // In the future, this could call a separate /api/compile endpoint
-    await handleGenerate()
+    if (!hardwareYamlRef.value) throw new Error('工作区为空，请先上传网表')
+    const { request_id } = await submitBuild(
+        hardwareYamlRef.value, taskYamlRef.value, componentsYamlRef.value,
+        bindYamlRef.value, paramsYamlRef.value, pubsubYamlRef.value,
+    )
+    // Poll until terminal state (max ~3 min, matching backend GEN_TIMEOUT + queue)
+    const deadline = Date.now() + 180_000
+    while (Date.now() < deadline) {
+        await new Promise(r => setTimeout(r, 2000))
+        const st = await getBuildStatus(request_id)
+        if (st.status === 'succeeded') {
+            if (st.compile_check === 'failed') {
+                const first = st.issues[0]?.message || '未知编译错误'
+                throw new Error(`编译失败：${first}`)
+            }
+            if (st.compile_check === 'skipped') {
+                throw new Error('编译检查被跳过：本机缺少 ARM 工具链（arm-none-eabi-gcc / cmake / ninja）')
+            }
+            lastBuildRequestId.value = request_id  // remember for flash
+            return // success — confirmation card shows "编译完成"
+        }
+        if (st.status === 'failed' || st.status === 'cancelled') {
+            const first = st.issues[0]?.message || `构建${st.status === 'failed' ? '失败' : '被取消'}`
+            throw new Error(first)
+        }
+    }
+    throw new Error('编译超时（>3 分钟），请查看后端日志')
 }
 
-/** Luigi-proposed action: flash firmware (runs only after user confirms the card). */
+/** Luigi-proposed action: flash firmware (runs only after user confirms the card).
+ *  Two-step safety: dry-run plan → confirm card → write with readback verify.
+ *  The last successful build's first .bin artifact is flashed. */
 async function luigiFlash() {
-    // Flashing requires hardware connection and pyOCD
-    // For now, show a notice that this feature requires additional setup
-    alert('烧录功能需要本地连接调试器（ST-Link/DAPLink）并安装 pyOCD。\n\n请确保：\n1. 目标板已连接\n2. 调试器驱动已安装\n3. 设置环境变量 HW2C_ENABLE_FLASH=1\n\n烧录将在后续版本中完整实现。')
+    if (!lastBuildRequestId.value) {
+        throw new Error('没有可烧录的构建产物：请先通过 Luigi 执行一次「编译项目」')
+    }
+    // Find a flashable .bin artifact from the last build
+    const st = await getBuildStatus(lastBuildRequestId.value)
+    const bin = st.artifact_manifest.find(a => a.name.endsWith('.bin'))
+    if (!bin) {
+        throw new Error('上次构建没有 .bin 产物，无法烧录（可烧录镜像仅支持 manifest 中的 .bin）')
+    }
+    // Dry-run plan first: validates image integrity, resolves address
+    const plan = await flashPlan(lastBuildRequestId.value, bin.name)
+    // Execute (backend enforces confirm=true + sector erase + readback)
+    const result = await flashWrite(lastBuildRequestId.value, bin.name, plan.slot)
+    if (result.ok === false) {
+        const err = result.error as { message?: string } | undefined
+        throw new Error(err?.message || '烧录回读校验失败')
+    }
+    if (result.already_identical) {
+        throw new Error(`目标板内容与 ${bin.name} 完全一致，无需重复烧录`)
+    }
 }
 </script>
 
