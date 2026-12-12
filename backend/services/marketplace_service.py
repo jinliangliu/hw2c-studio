@@ -129,9 +129,12 @@ def list_local_plugins(local_dirs: list[str] | None = None) -> list[dict[str, An
     """List plugins from user-configured local directories.
 
     Args:
-        local_dirs: List of directory paths to scan. If None, returns empty list.
-                    Future: read from config file or environment variable.
+        local_dirs: Directory paths to scan. If None, reads from the
+                    plugin_dir_store (env HW2C_PLUGIN_DIRS + saved config).
     """
+    if local_dirs is None:
+        from services import plugin_dir_store
+        local_dirs = plugin_dir_store.get_dirs()
     if not local_dirs:
         return []
 
@@ -148,9 +151,24 @@ def list_local_plugins(local_dirs: list[str] | None = None) -> list[dict[str, An
             if has_yaml:
                 summary = _get_plugin_summary(child)
                 summary["source"] = "local"
+                summary["source_dir"] = str(path)
                 plugins.append(summary)
 
     return plugins
+
+
+def _resolve_plugin_dir(name: str) -> Path | None:
+    """Resolve a plugin name to its directory (built-in first, then local)."""
+    name = _check_name(name)
+    builtin = _HW2C_ROOT / "examples" / name
+    if builtin.is_dir():
+        return builtin
+    from services import plugin_dir_store
+    for dir_path in plugin_dir_store.get_dirs():
+        candidate = Path(dir_path) / name
+        if candidate.is_dir():
+            return candidate
+    return None
 
 
 def get_plugin(name: str, layer: str | None = None) -> dict[str, Any]:
@@ -166,9 +184,9 @@ def get_plugin(name: str, layer: str | None = None) -> dict[str, Any]:
     """
     name = _check_name(name)
 
-    # Try built-in examples first
-    plugin_dir = _HW2C_ROOT / "examples" / name
-    if not plugin_dir.is_dir():
+    # Built-in examples first, then user-configured local directories
+    plugin_dir = _resolve_plugin_dir(name)
+    if plugin_dir is None:
         raise ValueError(f"E_FORBIDDEN: unknown plugin {name!r}")
 
     if layer is None:

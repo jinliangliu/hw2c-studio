@@ -31,8 +31,65 @@ const pluginDetail = ref<PluginDetail | null>(null)
 const loading = ref(false)
 const error = ref('')
 const showDetail = ref(false)
+const selectedCategory = ref('')
+
+// ---- Local plugin directories ----
+interface LocalDir { path: string; exists: boolean }
+const localDirs = ref<LocalDir[]>([])
+const newDirPath = ref('')
+const dirMsg = ref('')
+const showDirManager = ref(false)
 
 const API_BASE = '/api/marketplace'
+
+async function loadDirs() {
+  try {
+    const resp = await fetch(`${API_BASE}/dirs`)
+    if (resp.ok) {
+      const data = await resp.json()
+      localDirs.value = data.dirs || []
+    }
+  } catch { /* backend offline */ }
+}
+
+async function addDir() {
+  dirMsg.value = ''
+  const p = newDirPath.value.trim()
+  if (!p) return
+  try {
+    const resp = await fetch(`${API_BASE}/dirs`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ path: p }),
+    })
+    if (!resp.ok) {
+      const body = await resp.json().catch(() => null)
+      throw new Error(body?.detail || `HTTP ${resp.status}`)
+    }
+    newDirPath.value = ''
+    dirMsg.value = '目录已添加'
+    await loadDirs()
+    await loadPlugins()
+  } catch (e) {
+    dirMsg.value = e instanceof Error ? e.message : String(e)
+  }
+}
+
+async function removeDir(path: string) {
+  dirMsg.value = ''
+  try {
+    const resp = await fetch(`${API_BASE}/dirs`, {
+      method: 'DELETE',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ path }),
+    })
+    if (!resp.ok) throw new Error(`HTTP ${resp.status}`)
+    await loadDirs()
+    await loadPlugins()
+  } catch (e) {
+    dirMsg.value = e instanceof Error ? e.message : String(e)
+  }
+}
 
 async function loadPlugins() {
   loading.value = true
@@ -99,6 +156,7 @@ const emit = defineEmits<{
 
 onMounted(() => {
   loadPlugins()
+  loadDirs()
 })
 </script>
 
@@ -106,9 +164,41 @@ onMounted(() => {
   <div class="marketplace-panel">
     <div class="marketplace-header">
       <h2>Plugin Marketplace</h2>
-      <button class="refresh-btn" @click="loadPlugins" :disabled="loading">
-        ⟳ Refresh
-      </button>
+      <div class="header-actions">
+        <button class="refresh-btn" @click="showDirManager = !showDirManager">
+          📁 本地目录 ({{ localDirs.length }})
+        </button>
+        <button class="refresh-btn" @click="loadPlugins" :disabled="loading">
+          ⟳ Refresh
+        </button>
+      </div>
+    </div>
+
+    <!-- Local directory manager -->
+    <div v-if="showDirManager" class="dir-manager">
+      <p class="dir-hint">
+        添加本地目录后，其中的子目录（含六层 YAML）会作为本地插件出现在列表中。
+        目录路径必须是绝对路径，内容只读不执行。
+      </p>
+      <div class="dir-add-row">
+        <input
+          v-model="newDirPath"
+          type="text"
+          class="dir-input"
+          placeholder="C:\path\to\plugins"
+          @keydown.enter="addDir"
+        />
+        <button class="dir-add-btn" @click="addDir">添加</button>
+      </div>
+      <div v-if="dirMsg" class="dir-msg">{{ dirMsg }}</div>
+      <ul v-if="localDirs.length" class="dir-list">
+        <li v-for="d in localDirs" :key="d.path" class="dir-item">
+          <code :class="{ 'dir-missing': !d.exists }">{{ d.path }}</code>
+          <span v-if="!d.exists" class="dir-warn">（目录不存在）</span>
+          <button class="dir-remove" @click="removeDir(d.path)">移除</button>
+        </li>
+      </ul>
+      <p v-else class="dir-empty">尚未配置本地插件目录</p>
     </div>
 
     <div v-if="error" class="error-box">{{ error }}</div>
@@ -208,6 +298,102 @@ onMounted(() => {
   margin: 0;
   font-size: 1.5rem;
   color: var(--text);
+}
+
+.header-actions {
+  display: flex;
+  gap: 0.5rem;
+}
+
+/* ---- Local directory manager ---- */
+.dir-manager {
+  background: var(--bg-input);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 1rem;
+  margin-bottom: 1rem;
+}
+.dir-hint {
+  margin: 0 0 0.75rem 0;
+  font-size: 0.8rem;
+  color: var(--text-dim);
+  line-height: 1.5;
+}
+.dir-add-row {
+  display: flex;
+  gap: 0.5rem;
+  margin-bottom: 0.5rem;
+}
+.dir-input {
+  flex: 1;
+  padding: 0.4rem 0.6rem;
+  background: var(--bg-card);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  color: var(--text);
+  font-size: 0.8rem;
+  font-family: 'Consolas', 'Monaco', monospace;
+}
+.dir-add-btn {
+  padding: 0.4rem 1rem;
+  background: var(--accent);
+  border: none;
+  border-radius: 4px;
+  color: white;
+  cursor: pointer;
+  font-size: 0.8rem;
+}
+.dir-msg {
+  font-size: 0.75rem;
+  color: var(--green);
+  margin-bottom: 0.5rem;
+}
+.dir-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+.dir-item {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  padding: 0.4rem 0;
+  border-bottom: 1px solid var(--border);
+  font-size: 0.8rem;
+}
+.dir-item code {
+  flex: 1;
+  font-family: 'Consolas', 'Monaco', monospace;
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.dir-item code.dir-missing {
+  color: #ef4444;
+}
+.dir-warn {
+  font-size: 0.7rem;
+  color: #ef4444;
+  white-space: nowrap;
+}
+.dir-remove {
+  padding: 0.2rem 0.6rem;
+  background: none;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  color: var(--text-dim);
+  cursor: pointer;
+  font-size: 0.75rem;
+}
+.dir-remove:hover {
+  border-color: #ef4444;
+  color: #ef4444;
+}
+.dir-empty {
+  margin: 0;
+  font-size: 0.8rem;
+  color: var(--text-dim);
 }
 
 .refresh-btn {

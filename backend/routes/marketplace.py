@@ -12,6 +12,7 @@ from services.marketplace_service import (
     load_plugin,
     get_plugin_categories,
 )
+from services import plugin_dir_store
 
 router = APIRouter(prefix="/api/marketplace", tags=["marketplace"])
 
@@ -45,8 +46,13 @@ async def get_plugins():
     """List all available plugins (built-in + local)."""
     try:
         builtin = list_plugins()
-        local = list_local_plugins()  # TODO: read from config
+        local = list_local_plugins()  # reads plugin_dir_store (env + saved)
+        # Categories must cover local plugins too, not just built-ins.
         categories = get_plugin_categories()
+        for p in local:
+            cat = p["category"]
+            if p["name"] not in categories.get(cat, []):
+                categories.setdefault(cat, []).append(p["name"])
         return {
             "plugins": builtin + local,
             "categories": categories,
@@ -100,3 +106,41 @@ async def get_categories():
         return get_plugin_categories()
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
+
+
+# ---------------------------------------------------------------------------
+# Local plugin directory management
+# ---------------------------------------------------------------------------
+
+class AddDirRequest(BaseModel):
+    path: str
+
+
+@router.get("/dirs")
+async def list_dirs():
+    """Configured local plugin directories with existence status."""
+    return {"dirs": plugin_dir_store.list_dirs()}
+
+
+@router.post("/dirs")
+async def add_dir(req: AddDirRequest):
+    """Add a local plugin directory (must be an existing absolute path)."""
+    result = plugin_dir_store.add_dir(req.path)
+    if not result.get("ok"):
+        raise HTTPException(400, result.get("error", "invalid path"))
+    return result
+
+
+@router.delete("/dirs")
+async def remove_dir(req: AddDirRequest):
+    """Remove a local plugin directory from the list."""
+    result = plugin_dir_store.remove_dir(req.path)
+    if not result.get("ok"):
+        raise HTTPException(404, result.get("error", "not found"))
+    return result
+
+
+@router.delete("/dirs/all")
+async def clear_dirs():
+    """Remove all configured local plugin directories."""
+    return plugin_dir_store.clear_dirs()
