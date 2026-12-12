@@ -66,6 +66,13 @@ function toggleMarketplace() {
     showMarketplace.value = !showMarketplace.value
 }
 
+// ---- Debug ----
+const showDebugPanel = ref(false)
+
+function toggleDebugPanel() {
+    showDebugPanel.value = !showDebugPanel.value
+}
+
 function handleLoadPlugin(payload: { name: string; layers: Record<string, string> }) {
     // Merge plugin layers into workspace
     const { layers } = payload
@@ -521,8 +528,8 @@ async function luigiFlash() {
             <span class="badge">BETA</span>
             <span class="header-sub">Hardware-to-Code Visual Parser</span>
             <span class="header-spacer"></span>
-            <!-- Debug button (placeholder) -->
-            <button class="debug-btn" disabled title="在线调试（即将开放）">
+            <!-- Debug button -->
+            <button class="debug-btn" @click="toggleDebugPanel" title="在线调试">
                 🐛 Debug
             </button>
             <!-- Marketplace button -->
@@ -546,6 +553,25 @@ async function luigiFlash() {
         <!-- Marketplace panel -->
         <div v-if="showMarketplace" class="marketplace-overlay" @click.self="toggleMarketplace">
             <MarketplacePanel @load-plugin="handleLoadPlugin" />
+        </div>
+
+        <!-- Debug panel (placeholder) -->
+        <div v-if="showDebugPanel" class="debug-overlay" @click.self="toggleDebugPanel">
+            <div class="debug-panel-content">
+                <div class="debug-header">
+                    <h2>🐛 Online Debug</h2>
+                    <button class="close-btn" @click="toggleDebugPanel">&times;</button>
+                </div>
+                <div class="debug-body">
+                    <p>Debug session management is available via the API.</p>
+                    <p class="debug-hint">
+                        Start a debug session with <code>POST /api/debug/session</code> (requires <code>HW2C_ENABLE_FLASH=1</code> and <code>confirm: true</code>).
+                    </p>
+                    <p class="debug-hint">
+                        Full GUI integration (GDB server control, breakpoint UI, RTT console) will be added in a future release.
+                    </p>
+                </div>
+            </div>
         </div>
 
         <!-- Engine guide card -->
@@ -1089,6 +1115,62 @@ cd hw2c && pip install -e .</code></pre>
     width: 100%;
     max-height: 90vh;
     overflow-y: auto;
+}
+
+/* ---- Debug overlay ---- */
+.debug-overlay {
+    position: fixed;
+    top: 0;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    background: rgba(0, 0, 0, 0.7);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    z-index: 2000;
+    padding: 2rem;
+}
+
+.debug-panel-content {
+    background: var(--bg-card);
+    border-radius: 8px;
+    max-width: 600px;
+    width: 100%;
+    max-height: 80vh;
+    overflow-y: auto;
+}
+
+.debug-header {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    padding: 1rem;
+    border-bottom: 1px solid var(--border);
+}
+
+.debug-header h2 {
+    margin: 0;
+    font-size: 1.25rem;
+}
+
+.debug-body {
+    padding: 1.5rem;
+    line-height: 1.6;
+}
+
+.debug-hint {
+    font-size: 0.85rem;
+    color: var(--text-dim);
+    margin: 0.5rem 0;
+}
+
+.debug-hint code {
+    background: var(--bg-input);
+    padding: 0.2rem 0.4rem;
+    border-radius: 3px;
+    font-family: 'Consolas', 'Monaco', monospace;
+    font-size: 0.8rem;
 }
 
 /* ---- MCU chip clickable ---- */
