@@ -11,12 +11,13 @@ questions, and proposes actions that require explicit user confirmation in
 the frontend before execution.
 """
 
+import json
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 from typing import Any, Dict, Optional, List
 
 from services.assistant_service import handle_message
-from services.llm_service import LLMConfig, call_llm, build_messages
+from services.llm_service import LLMConfig, call_llm, build_messages, TOOL_DEFINITIONS
 from services import llm_config_store
 
 router = APIRouter(prefix="/api/assistant", tags=["assistant"])
@@ -90,9 +91,60 @@ async def chat(req: ChatRequest) -> ChatResponse:
                 workspace_snapshot=workspace,
                 conversation_history=req.conversation_history,
             )
-            reply = await call_llm(messages, config, stream=False)
+            # Call LLM with tools enabled
+            result = await call_llm(messages, config, stream=False, tools=TOOL_DEFINITIONS)
+
+            # Check if model wants to call tools
+            if isinstance(result, dict) and "tool_calls" in result:
+                # Convert tool calls to proposals
+                tool_calls = result["tool_calls"]
+                if tool_calls:
+                    # For now, only handle the first tool call
+                    first_call = tool_calls[0]
+                    function_name = first_call["function"]["name"]
+                    arguments = json.loads(first_call["function"]["arguments"]) if first_call["function"]["arguments"] else {}
+
+                    # Build proposal based on tool
+                    proposal = None
+                    if function_name == "generate_firmware":
+                        proposal = {
+                            "type": "action",
+                            "action": "generate",
+                            "message": "I'll generate the firmware project from your current workspace configuration."
+                        }
+                    elif function_name == "download_yaml":
+                        proposal = {
+                            "type": "action",
+                            "action": "download",
+                            "message": "I'll download your workspace YAML configuration files."
+                        }
+                    elif function_name == "compile_project":
+                        proposal = {
+                            "type": "action",
+                            "action": "compile",
+                            "message": "I'll compile your firmware project using the hw2c build pipeline.",
+                            "params": arguments
+                        }
+                    elif function_name == "flash_firmware":
+                        proposal = {
+                            "type": "action",
+                            "action": "flash",
+                            "message": "I'll flash the compiled firmware to your target MCU. This requires explicit confirmation.",
+                            "params": arguments
+                        }
+
+                    reply = result.get("content", "") or f"I'm proposing to {function_name.replace('_', ' ')}."
+
+                    return ChatResponse(
+                        reply=reply,
+                        proposal=proposal,
+                        out_of_scope=None,
+                        mode="llm",
+                    )
+
+            # Regular text response
             return ChatResponse(
-                reply=reply,
+                reply=result if isinstance(result, str) else str(result),
                 proposal=None,
                 out_of_scope=None,
                 mode="llm",

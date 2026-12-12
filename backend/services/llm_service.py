@@ -33,6 +33,73 @@ Important constraints:
 When users ask about firmware generation, compilation, or flashing, propose the action and explain what will happen. Always be concise and helpful."""
 
 
+# Tool definitions for function calling
+TOOL_DEFINITIONS = [
+    {
+        "type": "function",
+        "function": {
+            "name": "generate_firmware",
+            "description": "Generate firmware project from the current workspace YAML configuration. This will create a compilable embedded firmware project.",
+            "parameters": {
+                "type": "object",
+                "properties": {},
+                "required": []
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "download_yaml",
+            "description": "Download the current workspace YAML configuration files (hardware, task, bind, params, pubsub) as a zip archive.",
+            "parameters": {
+                "type": "object",
+                "properties": {},
+                "required": []
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "compile_project",
+            "description": "Compile the current firmware project using the hw2c build pipeline. Returns a build request ID for polling.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "project_name": {
+                        "type": "string",
+                        "description": "Optional project name override. Uses workspace project name if not provided."
+                    }
+                },
+                "required": []
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "flash_firmware",
+            "description": "Flash the compiled firmware binary to the target MCU. Requires explicit user confirmation. Uses pyOCD with safety checks (read-back verification).",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "request_id": {
+                        "type": "string",
+                        "description": "Build request ID from a previous compile_project call."
+                    },
+                    "slot": {
+                        "type": "string",
+                        "description": "Optional flash slot name. Uses default slot if not provided."
+                    }
+                },
+                "required": ["request_id"]
+            }
+        }
+    }
+]
+
+
 class LLMConfig:
     """LLM configuration for a single request."""
 
@@ -106,6 +173,7 @@ async def call_llm(
     messages: list[dict[str, str]],
     config: LLMConfig,
     stream: bool = False,
+    tools: list[dict[str, Any]] | None = None,
 ) -> AsyncIterator[str] | str:
     """Call LLM with conversation history.
 
@@ -113,9 +181,10 @@ async def call_llm(
         messages: List of {"role": "user"|"assistant"|"system", "content": "..."}
         config: LLM configuration
         stream: Whether to stream the response
+        tools: Optional tool definitions for function calling
 
     Returns:
-        If stream=False: Complete response string
+        If stream=False: Complete response string (or dict with tool_calls if tools used)
         If stream=True: Async iterator of response chunks
     """
     if not config.is_configured():
@@ -135,6 +204,10 @@ async def call_llm(
         "stream": stream,
     }
 
+    if tools:
+        payload["tools"] = tools
+        payload["tool_choice"] = "auto"
+
     url = f"{config.base_url}/chat/completions"
 
     if stream:
@@ -143,13 +216,27 @@ async def call_llm(
         return await _call_llm_once(url, headers, payload)
 
 
-async def _call_llm_once(url: str, headers: dict, payload: dict) -> str:
-    """Single (non-streaming) LLM call."""
+async def _call_llm_once(url: str, headers: dict, payload: dict) -> str | dict[str, Any]:
+    """Single (non-streaming) LLM call.
+
+    Returns:
+        If tools were used and model returned tool_calls: dict with "tool_calls" key
+        Otherwise: response content string
+    """
     async with httpx.AsyncClient(timeout=60.0) as client:
         resp = await client.post(url, headers=headers, json=payload)
         resp.raise_for_status()
         data = resp.json()
-        return data["choices"][0]["message"]["content"]
+        message = data["choices"][0]["message"]
+
+        # Check if model wants to call tools
+        if "tool_calls" in message and message["tool_calls"]:
+            return {
+                "tool_calls": message["tool_calls"],
+                "content": message.get("content", "")
+            }
+
+        return message.get("content", "")
 
 
 async def _stream_llm(url: str, headers: dict, payload: dict) -> AsyncIterator[str]:
