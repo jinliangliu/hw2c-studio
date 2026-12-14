@@ -220,7 +220,7 @@ const stats = computed(() => {
 
         <div class="chip-svg-wrap">
             <svg
-                viewBox="0 0 520 520"
+                :viewBox="`0 0 ${VIEW_W} ${VIEW_H}`"
                 class="chip-svg"
             >
                 <!-- Chip body shadow -->

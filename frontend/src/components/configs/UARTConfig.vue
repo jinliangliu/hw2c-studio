@@ -7,7 +7,6 @@
 import { computed } from 'vue'
 import type { PinModel, PeripheralModel } from '../../composables/useHardwareModel'
 import { findAlternativePins } from '../../composables/ConstraintEngine'
-import { pinBusColor } from '../../composables/BusColorMap'
 
 const props = defineProps<{
     peripheral: PeripheralModel
@@ -67,7 +66,6 @@ function candidatePins(signal: 'TX' | 'RX' | 'RTS' | 'CTS'): PinModel[] {
         pinId: p.id, function: p.function, af: p.af,
     }))
     const alts = findAlternativePins(fnName, assignments)
-    const altIds = new Set(alts.map(a => a.pinId))
 
     // Build candidate list
     const candidates = [...current]

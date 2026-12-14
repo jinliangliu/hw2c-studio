@@ -35,10 +35,6 @@ const currentFunction = computed(() =>
     currentPin.value?.function ?? 'Unassigned'
 )
 
-const currentAf = computed(() =>
-    currentPin.value?.af ?? 0
-)
-
 /* ---- Available AF functions ---- */
 const afFunctions = computed<AfEntry[]>(() =>
     findFunctionsForPin(props.pinId)
@@ -65,7 +61,6 @@ const groupedFunctions = computed(() => {
 /* ---- GPIO config (when selecting GPIO function) ---- */
 const gpioDirection = ref(currentFunction.value.includes('Input') ? 'input' : 'output')
 const gpioPull = ref(currentPin.value?.pull ?? 'none')
-const gpioSpeed = ref('low')
 
 const BUS_COLORS: Record<string, string> = {
     GPIO: '#8b5cf6', EXTI: '#f59e0b', TIM: '#06b6d4',

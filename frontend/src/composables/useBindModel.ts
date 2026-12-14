@@ -4,7 +4,7 @@
  * Manages interrupt bindings, peripheral assignments, and task-to-task
  * routing. Synchronises with a dedicated YAML string ref.
  */
-import { reactive, readonly, watch, type Ref } from 'vue'
+import { reactive, watch, type Ref } from 'vue'
 import { load, dump } from 'js-yaml'
 
 // ---------------------------------------------------------------------------
@@ -227,7 +227,8 @@ export function useBindModel(yamlRef: Ref<string>) {
     }
 
     return {
-        model: readonly(model),
+        /** Read-only by convention — mutate through the write* helpers above. */
+        model,
         writeInterrupt,
         addInterrupt,
         removeInterrupt,

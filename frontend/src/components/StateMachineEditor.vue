@@ -16,6 +16,7 @@ import { ref, computed, watch, markRaw, onMounted, onUnmounted, type Component }
 import {
     VueFlow, useVueFlow, Handle, MarkerType, Position,
     type Node, type Edge, type Connection,
+    type NodeMouseEvent, type EdgeMouseEvent,
 } from '@vue-flow/core'
 import { Background } from '@vue-flow/background'
 import { Controls } from '@vue-flow/controls'
@@ -41,9 +42,7 @@ const emit = defineEmits<{
 }>()
 
 /* ---- Vue Flow instance ---- */
-const {
-    onConnect, addNodes, addEdges, removeNodes, removeEdges, getNodes, getEdges, fitView,
-} = useVueFlow()
+const { addNodes, addEdges, removeNodes, removeEdges, getNodes, getEdges, fitView } = useVueFlow()
 
 /* ---- Local state ---- */
 interface StateData {
@@ -57,6 +56,20 @@ interface TransitionData {
     event: string
     guard?: string
     actionsText?: string
+}
+
+interface TransitionModel {
+    event: string
+    target: string
+    guard?: string
+    actions: string[]
+}
+
+interface StateModel {
+    name: string
+    on_entry: string[]
+    on_exit: string[]
+    transitions: TransitionModel[]
 }
 
 const selectedNodeId = ref<string | null>(null)
@@ -141,7 +154,7 @@ function syncGraph() {
 watch(() => props.behavior, syncGraph, { deep: true, immediate: true })
 
 /* ---- Node click → select for editing ---- */
-function handleNodeClick(node: Node) {
+function handleNodeClick({ node }: NodeMouseEvent) {
     selectedNodeId.value = node.id === selectedNodeId.value ? null : node.id
     selectedEdgeId.value = null
     const data = node.data as StateData
@@ -150,17 +163,16 @@ function handleNodeClick(node: Node) {
     }
 }
 
-function handleEdgeClick(edge: Edge, _event: MouseEvent) {
+function handleEdgeClick({ edge }: EdgeMouseEvent) {
     selectedEdgeId.value = edge.id === selectedEdgeId.value ? null : edge.id
     selectedNodeId.value = null
 }
 
 /* ---- Create new state node ---- */
 function addState() {
-    const nodes = getNodes.value
     const x = 150 + (nextStateIdx.value % 3) * 220
     const y = 300 + Math.floor(nextStateIdx.value / 3) * 120
-    nodes.push({
+    addNodes([{
         id: `state-new-${nextStateIdx.value}`,
         type: 'state-node',
         position: { x, y },
@@ -168,18 +180,16 @@ function addState() {
             label: `State${nextStateIdx.value}`,
             onEntry: '',
             onExit: '',
-            isInitial: nodes.length === 0,
+            isInitial: getNodes.value.length === 0,
         },
-    })
-    addNodes(nodes)
+    }])
     nextStateIdx.value++
     emitCurrentModel()
 }
 
 /* ---- Connect → create transition ---- */
 function handleConnect(connection: Connection) {
-    const edges = getEdges.value
-    edges.push({
+    addEdges([{
         id: `edge-${Date.now()}`,
         source: connection.source!,
         target: connection.target!,
@@ -189,8 +199,7 @@ function handleConnect(connection: Connection) {
         style: { stroke: EDGE_COLOR, strokeWidth: 2 },
         markerEnd: MarkerType.ArrowClosed,
         data: { event: '', guard: '', actionsText: '' },
-    })
-    addEdges(edges)
+    }])
     emitCurrentModel()
 }
 
@@ -201,7 +210,7 @@ function emitCurrentModel() {
 
     const states = nodes
         .filter(n => n.type === 'state-node' || n.id.startsWith('state'))
-        .map((n) => {
+        .map((n): StateModel => {
             const d = n.data as StateData
             return {
                 name: d.label,
@@ -345,8 +354,8 @@ const nodeTypes: Record<string, Component> = {
                     :nodes-draggable="true"
                     :nodes-connectable="true"
                     @connect="handleConnect"
-                    @node-click="(_evt: any, node: Node) => handleNodeClick(node)"
-                    @edge-click="(_e: Edge, evt: MouseEvent) => handleEdgeClick(_e, evt)"
+                    @node-click="handleNodeClick"
+                    @edge-click="handleEdgeClick"
                     @pane-click="selectedNodeId = null; selectedEdgeId = null"
                     class="sm-flow"
                 >

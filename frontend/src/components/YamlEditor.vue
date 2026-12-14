@@ -4,7 +4,7 @@
  *
  * Emits 'update:modelValue' on every change so parent can v-model the YAML string.
  */
-import { ref, watch, onMounted, onBeforeUnmount, type Ref } from 'vue'
+import { ref, watch, onMounted, onBeforeUnmount } from 'vue'
 import { EditorView, keymap, lineNumbers, highlightActiveLine } from '@codemirror/view'
 import { EditorState } from '@codemirror/state'
 import { yaml as yamlLang } from '@codemirror/lang-yaml'

@@ -88,6 +88,13 @@ const tickFreq = computed({
     set: (val) => emitUpdate('freertos_tick', { frequency_hz: Number(val) }),
 })
 
+/** Read a numeric input event; empty / invalid input falls back to 0. */
+function numberFromEvent(event: Event): number {
+    const raw = (event.target as HTMLInputElement).value
+    const parsed = Number(raw)
+    return Number.isFinite(parsed) ? parsed : 0
+}
+
 function emitUpdate(section: string, partial: Record<string, unknown>) {
     emit('update-clock', { [section]: partial })
 }
@@ -284,7 +291,7 @@ const svgContent = computed(() => {
                         <input
                             type="number"
                             :value="pllN"
-                            @input="pllN = ($event.target as HTMLInputElement).value"
+                            @input="pllN = numberFromEvent($event)"
                             :min="PLL_N_MIN" :max="PLL_N_MAX"
                             class="cfg-select cfg-select-sm"
                         />
@@ -348,7 +355,7 @@ const svgContent = computed(() => {
                         <input
                             type="number"
                             :value="tickFreq"
-                            @input="tickFreq = ($event.target as HTMLInputElement).value"
+                            @input="tickFreq = numberFromEvent($event)"
                             min="1" max="100000"
                             class="cfg-select"
                         />

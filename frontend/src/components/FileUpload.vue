@@ -15,7 +15,6 @@ const hint = computed(() => {
     return 'Drop .enet + .csv files here, or click to browse'
 })
 
-type DropState = 'idle' | 'drag' | 'loading' | 'done'
 </script>
 
 <template>

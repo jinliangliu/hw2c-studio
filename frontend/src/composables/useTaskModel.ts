@@ -4,7 +4,7 @@
  * Handles project metadata, FreeRTOS task definitions, and behavior
  * (state machine DSL). Synchronises with a dedicated YAML string ref.
  */
-import { reactive, readonly, watch, type Ref } from 'vue'
+import { reactive, watch, type Ref } from 'vue'
 import { load, dump } from 'js-yaml'
 
 // ---------------------------------------------------------------------------
@@ -269,7 +269,8 @@ export function useTaskModel(yamlRef: Ref<string>) {
     }
 
     return {
-        model: readonly(model),
+        /** Read-only by convention — mutate through the write* helpers above. */
+        model,
         writeProject,
         writeTask,
         addTask,

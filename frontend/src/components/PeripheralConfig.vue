@@ -6,7 +6,7 @@
  * configuration form (I2C/SPI/UART/GPIO). All mutations flow through
  * writePeripheral / writePin → auto-update YAML.
  */
-import type { PeripheralModel, PinModel } from '../../composables/useHardwareModel'
+import type { PeripheralModel, PinModel } from '../composables/useHardwareModel'
 import I2CConfig from './configs/I2CConfig.vue'
 import SPIConfig from './configs/SPIConfig.vue'
 import UARTConfig from './configs/UARTConfig.vue'

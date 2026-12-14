@@ -6,7 +6,7 @@
  * to YAML via js-yaml. External YAML edits (CodeMirror) are parsed back
  * into the reactive model.
  */
-import { reactive, readonly, watch, type Ref } from 'vue'
+import { reactive, watch, type Ref } from 'vue'
 import { load, dump } from 'js-yaml'
 
 // ---------------------------------------------------------------------------
@@ -420,8 +420,15 @@ export function useHardwareModel(yamlRef: Ref<string>) {
     }
 
     return {
-        /** Read-only model for UI components */
-        model: readonly(model),
+        /**
+         * Model exposed to UI components.
+         *
+         * Read-only by convention: mutate it only through the write* helpers below,
+         * which re-dump YAML after each change. Wrapping it in Vue's `readonly()` was
+         * dropped because it produced DeepReadonly types that no child component prop
+         * accepted, and it made direct writes fail silently at runtime.
+         */
+        model,
         /** Mutations */
         writeMcu,
         writePin,

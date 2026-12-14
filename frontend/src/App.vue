@@ -3,6 +3,7 @@ import { ref, computed, onMounted, onUnmounted } from 'vue'
 import type { ParseResponse, EngineHealth } from './api'
 import { uploadNetlist, generateFirmware, checkEngineHealth, submitBuild, getBuildStatus, flashPlan, flashWrite } from './api'
 import { useHardwareModel } from './composables/useHardwareModel'
+import type { PinModel, SleepModel, FlashPartition } from './composables/useHardwareModel'
 import { useTaskModel } from './composables/useTaskModel'
 import type { AppTaskModel } from './composables/useTaskModel'
 import { useBindModel } from './composables/useBindModel'
@@ -107,8 +108,8 @@ const activeTab = ref<'chip' | 'clock' | 'bank' | 'tasks' | 'bind' | 'behavior' 
 // ---- Six-layer YAML: three layers have structured models; components/params/pubsub are raw YAML for now ----
 const {
     model: hwModel,
-    writePin, addPin, removePin,
-    writePeripheral, addPeripheral, removePeripheral,
+    writePin,
+    writePeripheral, removePeripheral,
     writeSleep, writeClock, writeFlashPartitions,
     loadFromApi: loadHw,
 } = useHardwareModel(hardwareYamlRef)
@@ -386,9 +387,8 @@ function handleUpdateRouting(index: number, field: string, value: unknown) {
     writeRouting(index, field as any, value)
 }
 
-/** Update behavior (state machine) */
+/** Update behavior (state machine) — single write path via setBehavior */
 function handleUpdateBehavior(newBehavior: Record<string, unknown>) {
-    taskModel.behavior = newBehavior as any
     setBehavior(newBehavior as any)
 }
 
@@ -410,11 +410,11 @@ function handleAssignFunction(pinId: string, afFunction: string, af: number) {
 function handleUpdateGpio(pinId: string, field: string, value: unknown) {
     const idx = viewPins.value.findIndex(p => p.id === pinId)
     if (idx < 0) return
-    writePin(idx, field as any, value)
+    writePin(idx, field as keyof PinModel, value)
 }
 
 /** Update sleep / low-power configuration */
-function handleUpdateSleep(sleep: import('./composables/useHardwareModel').SleepModel) {
+function handleUpdateSleep(sleep: SleepModel) {
     writeSleep(sleep)
 }
 
@@ -422,7 +422,7 @@ function handleUpdateClock(partial: Record<string, unknown>) {
     writeClock(partial as any)
 }
 
-function handleUpdateFlashPartitions(partitions: import('./composables/useHardwareModel').FlashPartition[]) {
+function handleUpdateFlashPartitions(partitions: FlashPartition[]) {
     writeFlashPartitions(partitions)
 }
 
@@ -555,7 +555,7 @@ async function luigiFlash() {
             <MarketplacePanel @load-plugin="handleLoadPlugin" />
         </div>
 
-        <!-- Debug panel (placeholder) -->
+        <!-- Debug panel -->
         <div v-if="showDebugPanel" class="debug-overlay" @click.self="toggleDebugPanel">
             <div class="debug-panel-content">
                 <div class="debug-header">
@@ -563,12 +563,12 @@ async function luigiFlash() {
                     <button class="close-btn" @click="toggleDebugPanel">&times;</button>
                 </div>
                 <div class="debug-body">
-                    <p>Debug session management is available via the API.</p>
+                    <p>后端已具备 pyOCD GDB server 会话管理，前端调试控制台尚未接入。</p>
                     <p class="debug-hint">
-                        Start a debug session with <code>POST /api/debug/session</code> (requires <code>HW2C_ENABLE_FLASH=1</code> and <code>confirm: true</code>).
+                        启动会话：<code>POST /api/debug/session</code>（需 <code>HW2C_ENABLE_FLASH=1</code> 与 <code>confirm: true</code>），返回 GDB server 监听端口。
                     </p>
                     <p class="debug-hint">
-                        Full GUI integration (GDB server control, breakpoint UI, RTT console) will be added in a future release.
+                        输出流：<code>GET /api/debug/stream/{id}</code>（SSE）；断点：<code>POST /api/debug/breakpoint</code>，当前为记录态，注入目标需接入 GDB/MI 客户端。
                     </p>
                 </div>
             </div>
@@ -676,7 +676,7 @@ cd hw2c && pip install -e .</code></pre>
                     :pins="viewPins"
                     :index="selectedPeriIdx"
                     @update-peripheral="handlePeripheralUpdate"
-                    @update-pin="(idx, field, val) => writePin(idx, field, val)"
+                    @update-pin="(idx, field, val) => writePin(idx, field as keyof PinModel, val)"
                 />
 
                 <!-- Bus hints -->

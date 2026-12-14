@@ -19,8 +19,9 @@
  */
 import { computed, ref, watch, markRaw, onMounted, onUnmounted, type Component } from 'vue'
 import {
-    VueFlow, useVueFlow, Handle, MarkerType,
+    VueFlow, useVueFlow, Handle, MarkerType, Position,
     type Node, type Edge, type Connection,
+    type EdgeMouseEvent,
 } from '@vue-flow/core'
 import { Background } from '@vue-flow/background'
 import { Controls } from '@vue-flow/controls'
@@ -52,7 +53,7 @@ const emit = defineEmits<{
 }>()
 
 /* ---- Vue Flow instance ---- */
-const { onConnect, addNodes, addEdges, removeNodes, removeEdges, getNodes, getEdges, fitView } = useVueFlow()
+const { addNodes, addEdges, removeNodes, removeEdges, getNodes, getEdges, fitView } = useVueFlow()
 
 /* ---- Priority color ---- */
 function prioColor(p: number): string {
@@ -319,7 +320,7 @@ function handleConnect(connection: Connection) {
 /* Edge click → open editor                                            */
 /* ------------------------------------------------------------------ */
 
-function handleEdgeClick(edge: Edge, _event: MouseEvent) {
+function handleEdgeClick({ edge }: EdgeMouseEvent) {
     const data = edge.data as any
     if (!data || !data.edgeType) return
 
@@ -523,9 +524,9 @@ const editingPeripheralAssign = computed(() => {
                             <span class="vf-tag vf-tag-stack">{{ nodeProps.data.stack }}B</span>
                         </div>
                         <!-- Left: target handle (accepts incoming connections) -->
-                        <Handle type="target" :position="'left'" :id="'t-left'" class="vf-handle-custom vf-handle-target" />
+                        <Handle type="target" :position="Position.Left" :id="'t-left'" class="vf-handle-custom vf-handle-target" />
                         <!-- Right: source handle (emits outgoing connections) -->
-                        <Handle type="source" :position="'right'" :id="'s-right'" class="vf-handle-custom vf-handle-source-right" />
+                        <Handle type="source" :position="Position.Right" :id="'s-right'" class="vf-handle-custom vf-handle-source-right" />
                     </div>
                 </template>
 
@@ -536,7 +537,7 @@ const editingPeripheralAssign = computed(() => {
                         <span class="vf-src-name">{{ nodeProps.data.label }}</span>
                         <span class="vf-src-detail" v-if="nodeProps.data.detail">{{ nodeProps.data.detail }}</span>
                         <!-- Right handle only: source nodes emit outgoing connections -->
-                        <Handle type="source" :position="'right'" :id="'s-right'" class="vf-handle-custom vf-handle-source-right" />
+                        <Handle type="source" :position="Position.Right" :id="'s-right'" class="vf-handle-custom vf-handle-source-right" />
                     </div>
                 </template>
             </VueFlow>
