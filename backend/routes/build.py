@@ -14,7 +14,6 @@ from __future__ import annotations
 
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
-from typing import Any
 
 from services import generate_service as builds
 from services import flash_service as flash

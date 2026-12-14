@@ -1,7 +1,6 @@
 """POST /api/parse — upload netlist + optional BOM, return parsed hardware model."""
 
 import sys
-from pathlib import Path
 
 from paths import get_hw2c_root
 
@@ -9,17 +8,18 @@ from paths import get_hw2c_root
 _HW2C_ROOT = get_hw2c_root()
 sys.path.insert(0, str(_HW2C_ROOT))
 
-from fastapi import APIRouter, File, Form, UploadFile
+from fastapi import APIRouter, File, UploadFile
 
 from services.parse_service import (
     _extract_connections,
     build_default_component_templates,
     build_default_bind_yaml,
+    enrich_spi_chip_selects,
 )
 
 from schemas import (
     ParseResponse, McuInfo, PinInfo, PeripheralInfo,
-    ConnectionInfo, AppTaskInfo, Annotations,
+    AppTaskInfo, Annotations,
     BusHint, PeripheralHint, PowerHint, SignalRoleHint,
     PassiveConstraints, ProjectInfo, BindInfo,
     BindInterruptInfo, BindPeripheralAssignInfo, BindRoutingInfo,
@@ -75,6 +75,11 @@ async def parse_netlist(
     # Build response from hardware_yaml for MCU/pins/peripherals
     import yaml
     hw_doc = yaml.safe_load(hardware_yaml) or {}
+    enrich_notes = enrich_spi_chip_selects(hw_doc)
+    if enrich_notes:
+        # cs_pin was inferred from the netlist; re-serialise so the returned
+        # YAML and the generate step both see the completed peripheral.
+        hardware_yaml = yaml.safe_dump(hw_doc, sort_keys=False, allow_unicode=True)
     task_doc = yaml.safe_load(task_yaml) if task_yaml else {}
     components_yaml, params_yaml, pubsub_yaml = build_default_component_templates(hw_doc)
     components_doc = yaml.safe_load(components_yaml) or {}
@@ -153,10 +158,10 @@ async def parse_netlist(
     if result.passive_constraints:
         passive.summary_text = result.passive_constraints.summary()
 
-    # Warnings
-    warning = None
-    if result.warnings:
-        warning = "\n".join(result.warnings)
+    # Warnings — pipeline notices plus anything this route inferred
+    warning_lines = list(result.warnings or [])
+    warning_lines.extend(f"inferred: {note}" for note in enrich_notes)
+    warning = "\n".join(warning_lines) if warning_lines else None
 
     return ParseResponse(
         mcu=mcu,

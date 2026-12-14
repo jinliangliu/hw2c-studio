@@ -8,13 +8,59 @@ moved here from ``routes/parse.py`` so there is exactly one implementation of
 from __future__ import annotations
 
 import sys
-from pathlib import Path
 
 from paths import get_hw2c_root
 
 _HW2C_ROOT = get_hw2c_root()
 if str(_HW2C_ROOT) not in sys.path:
     sys.path.insert(0, str(_HW2C_ROOT))
+
+
+def enrich_spi_chip_selects(hw_doc: dict) -> list[str]:
+    """Fill in a missing ``cs_pin`` for SPI peripherals from NSS/CS pin labels.
+
+    The hw2c netlist pipeline derives ``bus: SPI1`` for SPI devices but does not
+    carry the chip-select net onto the peripheral, while the generator's device
+    models declare ``cs_pin`` as required (see ``models/SPI_Flash_W25Q32.yaml``).
+    Without this shim the parse → generate round trip fails validation with
+    "missing required field 'cs_pin'".
+
+    The mapping is deterministic: for a peripheral on ``SPI1`` we look for a pin
+    whose label starts with ``SPI1_`` and ends with ``_NSS`` / ``_CS``, which is
+    how the parser labels chip-select nets. Anything ambiguous is left untouched
+    so the generator can still report it.
+
+    Returns:
+        Human-readable notes describing each inferred assignment.
+    """
+    pins = hw_doc.get("pins") or []
+    peripherals = hw_doc.get("peripherals") or []
+    notes: list[str] = []
+
+    for peri in peripherals:
+        ptype = str(peri.get("type") or "")
+        if not ptype.upper().startswith("SPI"):
+            continue
+        if peri.get("cs_pin"):
+            continue
+        bus = str(peri.get("bus") or "").upper()
+        if not bus:
+            continue
+
+        for pin in pins:
+            label = str(pin.get("label") or "").upper()
+            if not label.startswith(bus + "_"):
+                continue
+            if not (label.endswith("_NSS") or label.endswith("_CS")):
+                continue
+            peri["cs_pin"] = pin.get("id")
+            notes.append(
+                f"{peri.get('name', '?')}: cs_pin={pin.get('id')} "
+                f"(inferred from net {pin.get('label')})"
+            )
+            break
+
+    return notes
 
 
 def _extract_connections(parsed_yaml: str) -> list[dict]:

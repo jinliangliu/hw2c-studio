@@ -12,7 +12,7 @@ the frontend before execution.
 """
 
 import json
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter
 from pydantic import BaseModel, Field
 from typing import Any, Dict, Optional, List
 

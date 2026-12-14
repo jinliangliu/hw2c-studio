@@ -59,6 +59,11 @@ def _safe(message: object) -> str:
     return re.sub(r"\s+", " ", text).strip()[:200]
 
 
+def safe_message(message: object) -> str:
+    """Public alias of :func:`_safe` for sibling services and routes."""
+    return _safe(message)
+
+
 def enabled() -> bool:
     """Hardware tools are registered only when explicitly opted in."""
     return os.environ.get("HW2C_ENABLE_FLASH") == "1"

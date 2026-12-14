@@ -73,7 +73,6 @@ def get_config() -> dict:
 def update_config(payload: dict) -> dict:
     """Update the in-memory config. ``api_key`` is write-only: accepted but
     never returned. Empty string for api_key keeps the existing key."""
-    global _config
     with _LOCK:
         if payload.get("provider"):
             _config.provider = str(payload["provider"])
@@ -89,9 +88,9 @@ def update_config(payload: dict) -> dict:
             _config.max_tokens = int(payload["max_tokens"])
         if payload.get("enabled") is not None:
             _config.enabled = bool(payload["enabled"])
-        if _config.source == "env" and _config.api_key:
-            _config.source = "env"  # env-seeded keys survive updates
-        else:
+        # Keep the "env" provenance badge only while the env is still the
+        # source of the key; anything else is a runtime (memory) override.
+        if not (_config.source == "env" and _config.api_key):
             _config.source = "memory"
     return get_config()
 

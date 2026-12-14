@@ -12,11 +12,8 @@ and a guided install card when something is missing.
 
 from __future__ import annotations
 
-import os
 import shutil
-import subprocess
 import sys
-from pathlib import Path
 from typing import Any
 
 from paths import get_hw2c_root

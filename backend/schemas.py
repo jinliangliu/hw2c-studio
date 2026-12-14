@@ -1,6 +1,6 @@
 """Pydantic models for HW2C Studio API request/response."""
-from typing import List, Optional, Dict
-from pydantic import BaseModel, Field
+from typing import List, Optional
+from pydantic import BaseModel, ConfigDict, Field
 
 
 # ---- Pin ----
@@ -145,13 +145,14 @@ class BindPeripheralAssignInfo(BaseModel):
 
 
 class BindRoutingInfo(BaseModel):
+    # ``from`` is a Python keyword, so the field is exposed as ``from_task`` and
+    # aliased; populate_by_name lets callers pass either spelling.
+    model_config = ConfigDict(populate_by_name=True)
+
     from_task: str = Field(alias="from")
     to: Optional[str] = None
     signal: str
     condition: Optional[str] = None
-
-    class Config:
-        populate_by_name = True
 
 
 class BindInfo(BaseModel):
