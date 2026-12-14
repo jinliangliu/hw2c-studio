@@ -55,15 +55,14 @@ timeline
     section 已交付
         可视化工作区 : 7-Tab 配置 + 引脚校验 + 绑定图
         固件生成链路 : 六层 YAML → hw2c gen → ZIP
-        Luigi 助手 : 规则引擎 + 确认卡 + 火箭动效
+        Luigi 助手 : 规则引擎 + LLM 工具调用 + 确认卡
         引擎检测 : 依赖巡检 + 安装引导
-        插件市场 : 内置 examples 浏览与加载
-    section 进行中
-        Luigi 大模型 : OpenAI 兼容 API 接入
-        编译 / 烧录提议 : pyOCD 烧录计划与回读校验
+        插件市场 : 内置 examples + 本地扩展目录
+        编译 / 烧录 : 异步构建轮询 + 烧录计划与回读校验
+        在线调试 : pyOCD GDB server 会话 + 输出流
     section 规划中
-        本地插件扩展 : 用户自定义插件目录
-        在线调试 : GDB 会话 / 断点 / RTT 输出（接口已预留）
+        断点注入 : 需接入 GDB/MI 客户端
+        RTT 控制台 : 目标端 RTT 缓冲解析
         代码生成建议 : LLM 基于 hw2c 契约生成或更新代码
 ```
 
@@ -73,12 +72,12 @@ timeline
 
 ```bash
 # 后端
-cd backend && pip install fastapi uvicorn python-multipart pyyaml
+cd backend && pip install -r requirements.txt
 uvicorn app:app --reload --port 8000
 
 # 前端
 cd frontend && npm install && npm run dev
-# 打开 http://localhost:5173
+# 打开 http://localhost:5173/hw2c-web/（Vite base 为 /hw2c-web/）
 ```
 
 工作流：上传网表 + BOM → 预览 MCU 与拓扑 → 配置时钟 / 分区 / 任务 / 绑定 → YAML 复核 → 生成固件 ZIP。
@@ -89,8 +88,15 @@ cd frontend && npm install && npm run dev
 |------|------|------|
 | POST | `/api/parse` | 上传网表 + BOM，返回结构化数据与六层 YAML |
 | POST | `/api/generate` | 提交六层 YAML，返回固件工程 ZIP |
-| POST | `/api/assistant/chat` | Luigi 对话（支持 llm_config 透传） |
+| POST | `/api/assistant/chat` | Luigi 对话（规则引擎 / LLM + 工具调用） |
+| GET·PUT·DELETE | `/api/assistant/config` | 服务端 LLM 配置（api_key 只写不读） |
 | GET | `/api/marketplace/plugins` | 插件列表 / 详情 / 加载 |
+| GET·POST·DELETE | `/api/marketplace/dirs` | 本地插件目录管理 |
+| POST | `/api/build` | 提交异步构建，返回 request_id |
+| GET | `/api/build/{id}` | 构建状态与产物清单 |
+| POST | `/api/flash/plan` · `/api/flash` | 烧录计划（dry-run）与写入（需 confirm） |
+| POST | `/api/debug/session` | 启动 pyOCD GDB server 会话（需 confirm） |
+| GET | `/api/debug/stream/{id}` | 调试输出 SSE 流 |
 | GET | `/api/health` | 健康检查 + 引擎依赖状态 |
 
 ## 本地 MCP Connector（WorkBuddy）
