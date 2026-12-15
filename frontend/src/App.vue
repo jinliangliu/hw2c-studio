@@ -563,12 +563,15 @@ async function luigiFlash() {
                     <button class="close-btn" @click="toggleDebugPanel">&times;</button>
                 </div>
                 <div class="debug-body">
-                    <p>后端已具备 pyOCD GDB server 会话管理，前端调试控制台尚未接入。</p>
+                    <p>后端已接入 GDB/MI 客户端：会话启动时自动连接 pyOCD gdbserver，支持真实断点、继续/暂停与 PC 读取。</p>
                     <p class="debug-hint">
-                        启动会话：<code>POST /api/debug/session</code>（需 <code>HW2C_ENABLE_FLASH=1</code> 与 <code>confirm: true</code>），返回 GDB server 监听端口。
+                        启动会话：<code>POST /api/debug/session</code>（需 <code>HW2C_ENABLE_FLASH=1</code> 与 <code>confirm: true</code>，可传 ELF 路径加载符号），返回 GDB server 端口与 <code>mi_attached</code>。
                     </p>
                     <p class="debug-hint">
-                        输出流：<code>GET /api/debug/stream/{id}</code>（SSE）；断点：<code>POST /api/debug/breakpoint</code>，当前为记录态，注入目标需接入 GDB/MI 客户端。
+                        断点与控制：<code>POST /api/debug/breakpoint</code>、<code>POST /api/debug/session/{id}/continue</code> / <code>interrupt</code>；状态与 SSE 流见 <code>/session/{id}/status</code> 与 <code>/stream/{id}</code>。
+                    </p>
+                    <p class="debug-hint">
+                        前端调试控制台界面尚未接入；RTT 控制台仍在规划中。
                     </p>
                 </div>
             </div>

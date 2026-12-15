@@ -59,9 +59,9 @@ timeline
         引擎检测 : 依赖巡检 + 安装引导
         插件市场 : 内置 examples + 本地扩展目录
         编译 / 烧录 : 异步构建轮询 + 烧录计划与回读校验
-        在线调试 : pyOCD GDB server 会话 + 输出流
+        在线调试 : pyOCD GDB server + GDB/MI 客户端（断点 / 运行控制 / PC）
     section 规划中
-        断点注入 : 需接入 GDB/MI 客户端
+        调试控制台 : 前端接入会话 / 断点 / SSE 输出
         RTT 控制台 : 目标端 RTT 缓冲解析
         代码生成建议 : LLM 基于 hw2c 契约生成或更新代码
 ```
@@ -95,8 +95,11 @@ cd frontend && npm install && npm run dev
 | POST | `/api/build` | 提交异步构建，返回 request_id |
 | GET | `/api/build/{id}` | 构建状态与产物清单 |
 | POST | `/api/flash/plan` · `/api/flash` | 烧录计划（dry-run）与写入（需 confirm） |
-| POST | `/api/debug/session` | 启动 pyOCD GDB server 会话（需 confirm） |
-| GET | `/api/debug/stream/{id}` | 调试输出 SSE 流 |
+| POST | `/api/debug/session` | 启动 GDB server 并挂接 GDB/MI（需 confirm） |
+| POST | `/api/debug/session/{id}/continue` · `/interrupt` | 运行 / 暂停目标 |
+| POST·DELETE | `/api/debug/breakpoint` | 通过 GDB/MI 下断点 / 删除断点 |
+| GET | `/api/debug/session/{id}/status` | CPU 状态、PC 与断点命中 |
+| GET | `/api/debug/stream/{id}` | 调试日志与状态事件 SSE 流 |
 | GET | `/api/health` | 健康检查 + 引擎依赖状态 |
 
 ## 本地 MCP Connector（WorkBuddy）
