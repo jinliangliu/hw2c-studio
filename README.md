@@ -60,6 +60,7 @@ timeline
         插件市场 : 内置 examples + 本地扩展目录
         编译 / 烧录 : 异步构建轮询 + 烧录计划与回读校验
         在线调试 : pyOCD GDB server + GDB/MI 客户端（断点 / 运行控制 / PC）
+        外网导入 : 链接探测 → 确认卡 → 临时目录下载解压 → 六层 YAML 载入
     section 规划中
         调试控制台 : 前端接入会话 / 断点 / SSE 输出
         RTT 控制台 : 目标端 RTT 缓冲解析
@@ -100,6 +101,8 @@ cd frontend && npm install && npm run dev
 | POST·DELETE | `/api/debug/breakpoint` | 通过 GDB/MI 下断点 / 删除断点 |
 | GET | `/api/debug/session/{id}/status` | CPU 状态、PC 与断点命中 |
 | GET | `/api/debug/stream/{id}` | 调试日志与状态事件 SSE 流 |
+| POST | `/api/import/probe` | 探测外网链接是否为 hw2c 工程文件（SSRF 防护） |
+| POST | `/api/import/url` | 确认后下载到临时目录并返回 YAML 层（需 confirm） |
 | GET | `/api/health` | 健康检查 + 引擎依赖状态 |
 
 ## 本地 MCP Connector（WorkBuddy）

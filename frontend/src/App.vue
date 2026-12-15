@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { ref, computed, onMounted, onUnmounted } from 'vue'
 import type { ParseResponse, EngineHealth } from './api'
-import { uploadNetlist, generateFirmware, checkEngineHealth, submitBuild, getBuildStatus, flashPlan, flashWrite } from './api'
+import { uploadNetlist, generateFirmware, checkEngineHealth, submitBuild, getBuildStatus, flashPlan, flashWrite, importFromUrl } from './api'
 import { useHardwareModel } from './composables/useHardwareModel'
 import type { PinModel, SleepModel, FlashPartition } from './composables/useHardwareModel'
 import { useTaskModel } from './composables/useTaskModel'
@@ -74,9 +74,8 @@ function toggleDebugPanel() {
     showDebugPanel.value = !showDebugPanel.value
 }
 
-function handleLoadPlugin(payload: { name: string; layers: Record<string, string> }) {
-    // Merge plugin layers into workspace
-    const { layers } = payload
+/** Apply YAML layers (from the marketplace or a remote import) and reload models. */
+function applyWorkspaceLayers(layers: Record<string, string>) {
     if (layers.hardware) {
         hardwareYamlRef.value = layers.hardware
     }
@@ -95,11 +94,24 @@ function handleLoadPlugin(payload: { name: string; layers: Record<string, string
     if (layers.pubsub) {
         pubsubYamlRef.value = layers.pubsub
     }
-    showMarketplace.value = false
     // Reload models from YAML
     loadHw(hardwareYamlRef.value)
     loadTask(taskYamlRef.value)
     loadBind(bindYamlRef.value)
+}
+
+function handleLoadPlugin(payload: { name: string; layers: Record<string, string> }) {
+    applyWorkspaceLayers(payload.layers)
+    showMarketplace.value = false
+}
+
+/** Luigi-proposed action: import a project from a URL (download runs server-side after confirm). */
+async function luigiImportUrl(url: string): Promise<string> {
+    const res = await importFromUrl(url)
+    applyWorkspaceLayers(res.layers)
+    const imported = Object.keys(res.layers).join(' / ')
+    const notes = res.notes?.length ? `；${res.notes.join('；')}` : ''
+    return `已导入 ${res.project_name || res.filename}（${imported}）${notes}`
 }
 
 /** Active tab: 0=Hardware, 1=Tasks, 2=Bind, 3=Behavior, 4=YAML */
@@ -936,6 +948,7 @@ cd hw2c && pip install -e .</code></pre>
             :on-download-yaml="luigiDownloadYaml"
             :on-compile="luigiCompile"
             :on-flash="luigiFlash"
+            :on-import-url="luigiImportUrl"
         />
     </div>
 </template>

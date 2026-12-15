@@ -15,9 +15,11 @@ import { ref, computed, watch, nextTick, onMounted, onUnmounted } from 'vue'
 
 // ---- Types ----
 interface Proposal {
-    action: 'generate_firmware' | 'download_yaml' | 'compile_project' | 'flash_firmware'
+    action: 'generate_firmware' | 'download_yaml' | 'compile_project' | 'flash_firmware' | 'import_url'
     label: string
     summary: string
+    /** Action-specific arguments, e.g. { url } for import_url. */
+    params?: { url?: string }
 }
 
 interface ChatMessage {
@@ -63,6 +65,8 @@ const props = defineProps<{
     onCompile?: () => Promise<void> | void
     /** Executed after the user confirms a flash_firmware proposal. */
     onFlash?: () => Promise<void> | void
+    /** Executed after the user confirms an import_url proposal; returns a result note. */
+    onImportUrl?: (url: string) => Promise<string | void> | string | void
 }>()
 
 // ---- State ----
@@ -378,6 +382,18 @@ function askSample(q: string) {
 }
 
 // ---- Confirmation card actions ----
+const IMPACT_TEXT: Record<Proposal['action'], string> = {
+    generate_firmware: '将调用 hw2c 生成固件工程并下载 ZIP。',
+    download_yaml: '将下载当前 hardware.yaml 文件。',
+    compile_project: '将调用本地工具链编译当前工程，生成 .elf/.bin 镜像。',
+    flash_firmware: '将通过 pyOCD 烧录上次编译产物到目标板，烧录后回读校验。',
+    import_url: '将把该链接下载到后端临时目录，读取其中的 YAML 层并覆盖当前工作区同名层。',
+}
+
+function impactOf(p: Proposal): string {
+    return IMPACT_TEXT[p.action] ?? ''
+}
+
 async function resolveProposal(msg: ChatMessage, action: 'confirm' | 'cancel') {
     if (!msg.proposal || msg.cardState !== 'pending') return
     if (action === 'cancel') {
@@ -408,6 +424,12 @@ async function resolveProposal(msg: ChatMessage, action: 'confirm' | 'cancel') {
             } else {
                 msg.cardNote = '烧录功能未配置。'
             }
+        } else if (msg.proposal.action === 'import_url') {
+            const url = msg.proposal.params?.url
+            if (!url) throw new Error('导入链接缺失，请重新发送链接')
+            if (!props.onImportUrl) throw new Error('导入功能未配置')
+            const note = await props.onImportUrl(url)
+            msg.cardNote = typeof note === 'string' && note ? note : '工程已导入工作区。'
         }
         msg.cardState = 'done'
     } catch (e: unknown) {
@@ -741,7 +763,7 @@ defineExpose({ open: openPanel, close: closePanel })
                         </div>
                         <div class="c-summary">{{ msg.proposal.summary }}</div>
                         <!-- Impact hint only while pending: after resolution it reads as a live warning. -->
-                        <div v-if="msg.cardState === 'pending'" class="c-impact">影响：{{ msg.proposal.action === 'generate_firmware' ? '将调用 hw2c 生成固件工程并下载 ZIP。' : '将下载当前 hardware.yaml 文件。' }}</div>
+                        <div v-if="msg.cardState === 'pending'" class="c-impact">影响：{{ impactOf(msg.proposal) }}</div>
 
                         <template v-if="msg.cardState === 'pending'">
                             <div class="c-actions">

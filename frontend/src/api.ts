@@ -344,3 +344,61 @@ export async function flashWrite(
     }
     return resp.json()
 }
+
+// ---- External project import (Luigi external access) ----
+
+export interface ImportProbe {
+    ok: boolean
+    url: string
+    filename: string
+    content_type: string
+    size: number | null
+    kind: 'zip' | 'yaml' | 'unknown'
+}
+
+export interface ImportResult {
+    ok: boolean
+    source_kind: 'zip' | 'yaml'
+    url: string
+    filename: string
+    size: number
+    project_name: string
+    layers: Record<string, string>
+    notes: string[]
+}
+
+/** Extract a readable error from a FastAPI JSON error response. */
+async function _readError(resp: Response, fallback: string): Promise<string> {
+    try {
+        const body = await resp.json()
+        const detail = body?.detail
+        if (typeof detail === 'string') return detail
+        if (detail && typeof detail === 'object') {
+            const code = detail.code ? `${detail.code}: ` : ''
+            return `${code}${detail.message || fallback}`
+        }
+    } catch { /* non-JSON body */ }
+    return `${fallback} (${resp.status})`
+}
+
+/** Probe a URL without downloading it: is it an hw2c project file? */
+export async function probeImportUrl(url: string): Promise<ImportProbe> {
+    const resp = await fetch(`${BASE}/import/probe`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ url }),
+    })
+    if (!resp.ok) throw new Error(await _readError(resp, 'Probe failed'))
+    return resp.json()
+}
+
+/** Download a project into the backend temp dir, read its YAML layers (confirm = true required). */
+export async function importFromUrl(url: string): Promise<ImportResult> {
+    const resp = await fetch(`${BASE}/import/url`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ url, confirm: true }),
+    })
+    if (!resp.ok) throw new Error(await _readError(resp, 'Import failed'))
+    return resp.json()
+}
