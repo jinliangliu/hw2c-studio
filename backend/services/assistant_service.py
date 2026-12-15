@@ -126,7 +126,8 @@ def _answer_help(snap: Dict[str, Any]) -> str:
         "我是 Luigi，HW2C Studio 的内置助手。我能做的：",
         "1. 回答当前工作区的问题：MCU 资源、引脚、外设、任务、绑定、时钟、Flash 分区；",
         "2. 诊断约束冲突与告警；",
-        "3. 提议执行动作：生成固件、下载 hardware.yaml——执行前会弹确认卡，你确认才生效。",
+        "3. 提议执行动作：生成固件、下载 hardware.yaml——执行前会弹确认卡，你确认才生效；",
+        "4. 导入外网工程：直接发 .zip / .yaml 链接，我访问确认后会先问你是否导入，确认后才下载到临时目录并读取六层 YAML。",
     ]
     if not has_workspace:
         lines.append("当前还没有解析任何工程：先上传 EDA 网表（.enet/.xml）和 BOM（.csv），我就能读到你配置的一切。")

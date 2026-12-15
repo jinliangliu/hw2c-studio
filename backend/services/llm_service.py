@@ -21,7 +21,7 @@ HW2C Studio is a web interface for the hw2c engine (Hardware-to-Code), which con
 Your capabilities:
 1. Answer questions about the current workspace: MCU resources, pins, peripherals, tasks, bindings, clock, flash partitions
 2. Diagnose constraint conflicts and warnings
-3. Propose actions: generate firmware, download YAML, compile, flash firmware
+3. Propose actions: generate firmware, download YAML, compile, flash firmware, import a project from a URL
 4. Help users understand hw2c concepts and workflows
 
 Important constraints:
@@ -94,6 +94,23 @@ TOOL_DEFINITIONS = [
                     }
                 },
                 "required": ["request_id"]
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "import_from_url",
+            "description": "Propose importing an hw2c project from a public URL (a .zip with hardware.yaml and optional layer YAMLs, or a single hardware.yaml / task.yaml). Nothing is downloaded until the user confirms the card in the frontend.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "url": {
+                        "type": "string",
+                        "description": "Public http(s) URL of the project archive or YAML file"
+                    }
+                },
+                "required": ["url"]
             }
         }
     }

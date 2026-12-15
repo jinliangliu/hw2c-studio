@@ -9,8 +9,14 @@ Luigi is an AI assistant (ported from the personal-agent-platform
 It reads the workspace snapshot the frontend sends, answers configuration
 questions, and proposes actions that require explicit user confirmation in
 the frontend before execution.
+
+External access: when a message contains an http(s) link, Luigi probes it
+(``services.remote_import.probe_url``). If the link points at an hw2c project
+file, the reply carries an ``import_url`` proposal; the download only happens
+when the user confirms the card and the frontend calls ``POST /api/import/url``.
 """
 
+import asyncio
 import json
 from fastapi import APIRouter
 from pydantic import BaseModel, Field
@@ -18,7 +24,8 @@ from typing import Any, Dict, Optional, List
 
 from services.assistant_service import handle_message
 from services.llm_service import LLMConfig, call_llm, build_messages, TOOL_DEFINITIONS
-from services import llm_config_store
+from services import llm_config_store, remote_import
+from services.remote_import import RemoteImportError
 
 router = APIRouter(prefix="/api/assistant", tags=["assistant"])
 
@@ -56,9 +63,118 @@ class ChatResponse(BaseModel):
     mode: str = "rule"  # "rule" or "llm"
 
 
+# ---------------------------------------------------------------------------
+# Proposal builders (shared by the URL flow and the LLM tool-call flow)
+# ---------------------------------------------------------------------------
+
+def _format_size(size: Optional[int]) -> str:
+    if not size:
+        return ""
+    if size < 1024:
+        return f"（{size} B）"
+    if size < 1024 * 1024:
+        return f"（{size / 1024:.1f} KB）"
+    return f"（{size / (1024 * 1024):.1f} MB）"
+
+
+def _import_proposal(
+    url: str, filename: str = "", kind: str = "zip", size: Optional[int] = None
+) -> Dict[str, Any]:
+    what = {"zip": "工程压缩包", "yaml": "工程 YAML"}.get(kind, "工程文件")
+    name = f" {filename}" if filename else ""
+    return {
+        "action": "import_url",
+        "label": "导入外网工程",
+        "summary": (
+            f"将把{what}{name}{_format_size(size)} 下载到后端临时目录，"
+            "读取其中的 YAML 层并覆盖当前工作区同名层（缺失层保持现状），导入后清理临时目录。"
+        ),
+        "params": {"url": url},
+    }
+
+
+async def _handle_url_message(url: str) -> ChatResponse:
+    """Probe a user-supplied link and ask for import confirmation when it is a project."""
+    try:
+        probe = await asyncio.to_thread(remote_import.probe_url, url)
+    except RemoteImportError as exc:
+        return ChatResponse(
+            reply=(
+                f"我尝试访问了这个链接，但没能取到内容：{exc.message}。"
+                "请确认链接指向公网可访问的 .zip 或 .yaml 工程文件。"
+            ),
+            proposal=None,
+            out_of_scope=None,
+            mode="rule",
+        )
+
+    kind = probe.get("kind", "unknown")
+    filename = probe.get("filename") or ""
+    if kind == "unknown":
+        ct = probe.get("content_type") or "未知内容类型"
+        return ChatResponse(
+            reply=(
+                f"链接可以访问（{ct}），但没有发现可导入的 hw2c 工程文件。"
+                "支持：包含 hardware.yaml 等六层 YAML 的 .zip，或单个 hardware.yaml / task.yaml。"
+            ),
+            proposal=None,
+            out_of_scope=None,
+            mode="rule",
+        )
+
+    what = "工程压缩包" if kind == "zip" else "工程 YAML"
+    return ChatResponse(
+        reply=(
+            f"我访问了这个链接：发现{what} {filename or '(未命名)'}{_format_size(probe.get('size'))}。"
+            "是否把它导入到当前工作区？确认后才下载到临时目录并导入。"
+        ),
+        proposal=_import_proposal(probe.get("url") or url, filename, kind, probe.get("size")),
+        out_of_scope=None,
+        mode="rule",
+    )
+
+
+_LLM_TOOL_PROPOSALS: Dict[str, tuple[str, str]] = {
+    "generate_firmware": ("generate_firmware", "生成固件 ZIP"),
+    "download_yaml": ("download_yaml", "下载 hardware.yaml"),
+    "compile_project": ("compile_project", "编译项目"),
+    "flash_firmware": ("flash_firmware", "烧录固件到目标板"),
+}
+
+
+def _proposal_from_tool(
+    function_name: str, arguments: Dict[str, Any]
+) -> Optional[Dict[str, Any]]:
+    """Map an LLM tool call to the frontend proposal vocabulary."""
+    if function_name == "import_from_url":
+        url = str(arguments.get("url", "")).strip()
+        try:
+            url = remote_import.validate_url(url)
+        except RemoteImportError:
+            return None
+        return _import_proposal(url)
+
+    mapped = _LLM_TOOL_PROPOSALS.get(function_name)
+    if not mapped:
+        return None
+    action, label = mapped
+    return {
+        "action": action,
+        "label": label,
+        "summary": f"Luigi 提议执行「{label}」，请在确认卡中确认后执行。",
+    }
+
+
 @router.post("/chat", response_model=ChatResponse)
 async def chat(req: ChatRequest) -> ChatResponse:
     workspace = req.workspace.model_dump() if req.workspace else {}
+
+    # External access: a link in the message is probed first; if it is a project
+    # file Luigi asks for confirmation, the download only runs after the user
+    # confirms (POST /api/import/url).
+    urls = remote_import.extract_urls(req.message)
+    if urls:
+        return await _handle_url_message(urls[0])
 
     # Config precedence: explicit request config > server-stored config.
     config: Optional[LLMConfig] = None
@@ -96,45 +212,22 @@ async def chat(req: ChatRequest) -> ChatResponse:
 
             # Check if model wants to call tools
             if isinstance(result, dict) and "tool_calls" in result:
-                # Convert tool calls to proposals
-                tool_calls = result["tool_calls"]
+                tool_calls = result.get("tool_calls") or []
                 if tool_calls:
-                    # For now, only handle the first tool call
                     first_call = tool_calls[0]
                     function_name = first_call["function"]["name"]
-                    arguments = json.loads(first_call["function"]["arguments"]) if first_call["function"]["arguments"] else {}
+                    raw_args = first_call["function"].get("arguments") or "{}"
+                    try:
+                        arguments = json.loads(raw_args) if isinstance(raw_args, str) else dict(raw_args)
+                    except (TypeError, ValueError):
+                        arguments = {}
 
-                    # Build proposal based on tool
-                    proposal = None
-                    if function_name == "generate_firmware":
-                        proposal = {
-                            "type": "action",
-                            "action": "generate",
-                            "message": "I'll generate the firmware project from your current workspace configuration."
-                        }
-                    elif function_name == "download_yaml":
-                        proposal = {
-                            "type": "action",
-                            "action": "download",
-                            "message": "I'll download your workspace YAML configuration files."
-                        }
-                    elif function_name == "compile_project":
-                        proposal = {
-                            "type": "action",
-                            "action": "compile",
-                            "message": "I'll compile your firmware project using the hw2c build pipeline.",
-                            "params": arguments
-                        }
-                    elif function_name == "flash_firmware":
-                        proposal = {
-                            "type": "action",
-                            "action": "flash",
-                            "message": "I'll flash the compiled firmware to your target MCU. This requires explicit confirmation.",
-                            "params": arguments
-                        }
-
-                    reply = result.get("content", "") or f"I'm proposing to {function_name.replace('_', ' ')}."
-
+                    proposal = _proposal_from_tool(function_name, arguments)
+                    reply = result.get("content") or (
+                        f"我可以{proposal['label']}，请在确认卡中确认后执行。"
+                        if proposal
+                        else "这个请求没能转成可执行动作，请补充说明。"
+                    )
                     return ChatResponse(
                         reply=reply,
                         proposal=proposal,

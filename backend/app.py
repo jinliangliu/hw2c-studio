@@ -22,6 +22,7 @@ from routes.assistant import router as assistant_router
 from routes.marketplace import router as marketplace_router
 from routes import debug as debug_routes
 from routes.build import router as build_router
+from routes.importer import router as import_router
 from services.engine_health_service import get_engine_health
 
 
@@ -55,6 +56,7 @@ app.include_router(assistant_router)
 app.include_router(marketplace_router)
 app.include_router(debug_routes.router)
 app.include_router(build_router)
+app.include_router(import_router)
 
 
 @app.get("/api/health")
