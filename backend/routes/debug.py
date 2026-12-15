@@ -1,25 +1,36 @@
 """Debug API routes for HW2C Studio.
 
-Online debugging is built on a pyOCD GDB server owned by the backend:
+Each debug session owns two child processes:
 
-* ``POST /session`` spawns ``pyocd gdbserver`` for the requested target and waits
-  until the server reports that it is listening. The process lifetime is tied to
-  the session, and every session is stopped when the app shuts down.
-* ``GET /stream/{id}`` streams the server output as Server-Sent Events.
-* Breakpoints are recorded per session. Inserting them into a live target needs a
-  GDB/MI client, which is not wired up yet — they stay ``pending`` and say so.
+    pyocd gdbserver (127.0.0.1:<free port>)  ◀── arm-none-eabi-gdb --interpreter=mi2
+                                                  (services/gdb_mi.MIGDB)
+
+* ``POST /session`` starts the gdbserver, then attaches a GDB/MI client to it
+  (optional ELF symbols via ``firmware_path``). If no gdb binary is installed the
+  session still runs, but breakpoints stay recorded-only and execution control
+  is unavailable.
+* ``POST /breakpoint`` / ``DELETE /breakpoint/{id}`` insert/delete real gdb
+  breakpoints when the MI client is attached.
+* ``POST /session/{id}/continue|interrupt`` control execution; ``GET
+  /session/{id}/status`` reports CPU state and program counter as observed from
+  MI async records.
+* ``GET /stream/{id}`` streams gdbserver + gdb output and stop/run events as SSE.
 
 Safety model (same gate as flashing):
 
 1. ``HW2C_ENABLE_FLASH=1`` must be set, otherwise the routes answer 403.
 2. ``confirm: true`` must be sent explicitly, otherwise 403.
-3. Targets and addresses are validated before they reach pyOCD, and errors are
-   sanitised so no local path or raw traceback crosses the boundary.
+3. Targets, addresses and conditions are validated before they reach gdb/pyOCD;
+   errors are sanitised so no local path or raw traceback crosses the boundary.
+4. The session loads symbols only — flashing stays in ``/api/flash`` (write +
+   read-back verification), never through the debug channel.
 """
 
 from __future__ import annotations
 
 import asyncio
+import json
+import os
 import re
 import socket
 import uuid
@@ -34,6 +45,7 @@ from pydantic import BaseModel
 
 from services import flash_service
 from services.flash_service import FlashError
+from services.gdb_mi import MIError, MIGDB, find_gdb, stop_summary
 
 router = APIRouter(prefix="/api/debug", tags=["debug"])
 
@@ -44,7 +56,10 @@ _ADDRESS_RE = re.compile(r"^(0[xX][0-9a-fA-F]{1,16}|[A-Za-z_][A-Za-z0-9_]{0,127}
 
 _STARTUP_TIMEOUT_S = 10.0
 _STOP_TIMEOUT_S = 5.0
+_STATE_WAIT_S = 2.0
+_CONDITION_MAX = 200
 _LOG_LINES = 200
+_EVENT_LINES = 500
 _POLL_INTERVAL_S = 0.5
 _HEARTBEAT_EVERY_S = 5.0
 
@@ -58,14 +73,17 @@ _READY_MARKERS = ("GDB server", "listening", "Press Ctrl+C")
 
 @dataclass
 class Breakpoint:
-    """A breakpoint request recorded against a session."""
+    """A breakpoint tracked for a session; inserted into gdb when MI is attached."""
 
     id: str
     address: str
     condition: Optional[str] = None
-    status: str = "pending"
-    note: str = "not inserted: no GDB/MI client attached yet"
+    status: str = "pending"            # pending | inserted
+    note: str = "recorded only: gdb/mi not attached"
     hits: int = 0
+    number: str = ""                   # gdb breakpoint number
+    location: str = ""                 # func / offset gdb resolved it to
+    gdb_addr: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -75,25 +93,44 @@ class Breakpoint:
             "status": self.status,
             "note": self.note,
             "hits": self.hits,
+            "number": self.number,
+            "location": self.location,
+            "gdb_addr": self.gdb_addr,
         }
 
 
 @dataclass
 class DebugSession:
-    """A pyOCD GDB server instance plus its bookkeeping."""
+    """A pyOCD GDB server plus its GDB/MI client and bookkeeping."""
 
     session_id: str
     target: str
     firmware_path: Optional[str]
     port: int
     created_at: str
-    status: str = "starting"          # starting | running | failed | stopped
+    status: str = "starting"           # starting | running | stopping | stopped | failed
     error: str = ""
     process: Optional[asyncio.subprocess.Process] = None
     reader: Optional[asyncio.Task] = None
     ready: asyncio.Event = field(default_factory=asyncio.Event)
     logs: deque = field(default_factory=lambda: deque(maxlen=_LOG_LINES))
     breakpoints: list[Breakpoint] = field(default_factory=list)
+    # --- GDB/MI state, updated from async records ---
+    mi: Optional[MIGDB] = None
+    cpu_state: str = "unknown"         # unknown | running | halted
+    pc: str = ""
+    func: str = ""
+    stop_reason: str = ""
+    events: deque = field(default_factory=lambda: deque(maxlen=_EVENT_LINES))
+    seq: int = 0
+
+    def push_event(self, name: str, data: dict[str, Any]) -> None:
+        self.seq += 1
+        self.events.append((self.seq, name, data))
+
+    def push_log(self, line: str, source: str = "pyocd") -> None:
+        self.logs.append(line)
+        self.push_event("log", {"line": line, "source": source})
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -104,6 +141,11 @@ class DebugSession:
             "status": self.status,
             "created_at": self.created_at,
             "error": self.error,
+            "mi_attached": self.mi is not None,
+            "cpu_state": self.cpu_state,
+            "program_counter": self.pc or None,
+            "func": self.func or None,
+            "stop_reason": self.stop_reason or None,
             "breakpoints": [bp.to_dict() for bp in self.breakpoints],
             "log_tail": list(self.logs)[-20:],
         }
@@ -129,6 +171,7 @@ class DebugSessionResponse(BaseModel):
     status: str
     message: str
     port: int = 0
+    mi_attached: bool = False
 
 
 class BreakpointRequest(BaseModel):
@@ -142,6 +185,9 @@ class BreakpointResponse(BaseModel):
     address: str
     status: str
     note: str = ""
+    number: str = ""
+    location: str = ""
+    gdb_addr: str = ""
 
 
 # ---------------------------------------------------------------------------
@@ -150,6 +196,11 @@ class BreakpointResponse(BaseModel):
 
 def _http_error(status: int, code: str, message: str) -> HTTPException:
     return HTTPException(status_code=status, detail={"code": code, "message": message})
+
+
+def _mi_http_error(exc: MIError) -> HTTPException:
+    status = 504 if exc.code == "E_TIMEOUT" else 502
+    return _http_error(status, exc.code, flash_service.safe_message(exc.message))
 
 
 def _require_enabled() -> None:
@@ -188,6 +239,67 @@ def _utc_now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
+def _valid_condition(condition: Optional[str]) -> Optional[str]:
+    """A breakpoint condition is a C expression; reject control characters."""
+    if condition is None:
+        return None
+    condition = condition.strip()
+    if not condition:
+        return None
+    if len(condition) > _CONDITION_MAX or any(ord(ch) < 32 or ord(ch) == 127 for ch in condition):
+        raise _http_error(400, "E_BAD_INPUT", "breakpoint condition is invalid")
+    return condition
+
+
+def _on_mi_event(session: DebugSession, record: dict[str, Any]) -> None:
+    """Synchronous listener for MI async/stream records (runs in the reader task)."""
+    rtype = record.get("type")
+    if rtype == "stream":
+        text = str(record.get("text", "")).rstrip("\r\n")
+        if text:
+            session.push_log(flash_service.safe_message(text), source="gdb")
+        return
+
+    cls = record.get("class", "")
+    results = record.get("results") or {}
+
+    if cls == "stopped":
+        summary = stop_summary(results)
+        session.cpu_state = "halted"
+        session.pc = summary["pc"]
+        session.func = summary["func"]
+        session.stop_reason = summary["reason"]
+        if summary["reason"] == "breakpoint-hit" and summary["bkptno"]:
+            for bp in session.breakpoints:
+                if bp.number and bp.number == summary["bkptno"]:
+                    bp.hits += 1
+                    break
+        session.push_event("stopped", summary)
+    elif cls == "running":
+        session.cpu_state = "running"
+        session.push_event("running", {"thread_id": results.get("thread-id", "")})
+    elif cls == "exited":
+        # gdb terminated on its own (crash / quit): fail the session if live.
+        session.cpu_state = "unknown"
+        if session.status == "running":
+            session.status = "failed"
+            session.error = session.error or "gdb exited unexpectedly"
+        session.push_event("mi-exited", {})
+    elif cls in ("thread-selected", "thread-created", "thread-exited"):
+        session.push_event(cls, results)
+
+
+async def _wait_for_state(session: DebugSession, target: str, timeout: float) -> bool:
+    """Poll until ``session.cpu_state == target``; returns True when reached."""
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout
+    while loop.time() < deadline:
+        if session.cpu_state == target:
+            return True
+        await asyncio.sleep(0.05)
+    return session.cpu_state == target
+
+
 async def _pump_output(session: DebugSession) -> None:
     """Collect pyOCD output, flag readiness, and record how the process ended."""
     process = session.process
@@ -198,7 +310,7 @@ async def _pump_output(session: DebugSession) -> None:
             line = raw.decode("utf-8", errors="replace").rstrip()
             if not line:
                 continue
-            session.logs.append(flash_service.safe_message(line))
+            session.push_log(flash_service.safe_message(line))
             if session.status == "starting" and any(m in line for m in _READY_MARKERS):
                 session.status = "running"
                 session.ready.set()
@@ -214,7 +326,15 @@ async def _pump_output(session: DebugSession) -> None:
 
 
 async def _stop_session(session: DebugSession) -> None:
-    """Terminate the GDB server, escalating to kill if it ignores SIGTERM."""
+    """Close the MI client, then terminate the GDB server, escalating to kill."""
+    session.status = "stopping"
+
+    if session.mi is not None:
+        try:
+            await session.mi.close()
+        except Exception:  # noqa: BLE001 - never let cleanup raise
+            pass
+
     process = session.process
     if process is not None and process.returncode is None:
         try:
@@ -240,19 +360,61 @@ async def shutdown_sessions() -> None:
     _sessions.clear()
 
 
+async def _attach_mi(session: DebugSession) -> None:
+    """Start the GDB/MI client and connect it to the session's gdbserver.
+
+    Raises MIError when gdb is present but cannot attach; a missing gdb binary
+    is not an error (the session simply runs without MI).
+    """
+    binary = find_gdb()
+    if not binary:
+        session.push_log("gdb binary not found: breakpoints stay record-only", source="studio")
+        return
+
+    mi = MIGDB(binary)
+    await mi.start()
+    mi.add_listener(lambda record: _on_mi_event(session, record))
+    session.mi = mi
+
+    await mi.connect_extended_remote("127.0.0.1", session.port)
+    if session.firmware_path:
+        await mi.load_executable(session.firmware_path)
+
+    # gdbserver halts the target on attach and gdb reports it via *stopped.
+    if not await _wait_for_state(session, "halted", _STATE_WAIT_S):
+        # Fall back to a synchronous query if the async record was missed.
+        try:
+            results = await mi.command("-thread-info", timeout=_STATE_WAIT_S)
+            threads = results.get("threads") or []
+            if threads and isinstance(threads[0], dict):
+                thread = threads[0]
+                frame = thread.get("frame") or {}
+                session.cpu_state = "halted" if thread.get("state") == "stopped" else "unknown"
+                session.pc = str(frame.get("addr", session.pc))
+                session.func = str(frame.get("func", session.func))
+        except MIError:
+            pass
+
+
 # ---------------------------------------------------------------------------
 # Routes
 # ---------------------------------------------------------------------------
 
 @router.post("/session", response_model=DebugSessionResponse)
 async def start_debug_session(req: DebugSessionRequest) -> DebugSessionResponse:
-    """Start a pyOCD GDB server for ``req.target`` and return its session id."""
+    """Start a pyOCD GDB server and attach a GDB/MI client to it."""
     _require_enabled()
     _require_confirm(req.confirm)
 
     target = req.target.strip()
     if not _TARGET_RE.match(target):
         raise _http_error(400, "E_BAD_INPUT", "invalid target name")
+
+    firmware_path: Optional[str] = None
+    if req.firmware_path:
+        firmware_path = os.path.abspath(os.path.expanduser(req.firmware_path))
+        if not os.path.isfile(firmware_path):
+            raise _http_error(400, "E_BAD_INPUT", "firmware_path does not exist")
 
     try:
         binary = flash_service.pyocd_binary()
@@ -263,7 +425,7 @@ async def start_debug_session(req: DebugSessionRequest) -> DebugSessionResponse:
     session = DebugSession(
         session_id=str(uuid.uuid4()),
         target=target,
-        firmware_path=req.firmware_path,
+        firmware_path=firmware_path,
         port=port,
         created_at=_utc_now(),
     )
@@ -302,17 +464,33 @@ async def start_debug_session(req: DebugSessionRequest) -> DebugSessionResponse:
             502, "E_PROBE", session.error or "pyocd gdbserver exited during startup"
         )
 
+    try:
+        await _attach_mi(session)
+    except MIError as exc:
+        await _stop_session(session)
+        _sessions.pop(session.session_id, None)
+        raise _mi_http_error(exc) from exc
+
+    if session.mi is not None:
+        message = f"GDB server on 127.0.0.1:{port} for {target}, gdb/mi attached"
+    else:
+        message = (
+            f"GDB server on 127.0.0.1:{port} for {target}; "
+            "gdb binary not found — breakpoints will be recorded only"
+        )
+
     return DebugSessionResponse(
         session_id=session.session_id,
         status=session.status,
-        message=f"GDB server listening on 127.0.0.1:{port} for {target}",
+        message=message,
         port=port,
+        mi_attached=session.mi is not None,
     )
 
 
 @router.post("/session/{session_id}/stop")
 async def stop_debug_session(session_id: str) -> dict[str, Any]:
-    """Stop the GDB server and drop the session."""
+    """Stop the MI client, the GDB server and drop the session."""
     session = _get_session(session_id)
     await _stop_session(session)
     _sessions.pop(session_id, None)
@@ -321,19 +499,50 @@ async def stop_debug_session(session_id: str) -> dict[str, Any]:
 
 @router.get("/session/{session_id}/status")
 async def get_debug_status(session_id: str) -> dict[str, Any]:
-    """Session metadata, pyOCD log tail and recorded breakpoints."""
+    """Session metadata, MI state (cpu_state / program_counter) and breakpoints."""
     session = _get_session(session_id)
+    return session.to_dict()
+
+
+@router.post("/session/{session_id}/continue")
+async def continue_execution(session_id: str) -> dict[str, Any]:
+    """Resume the target."""
+    session = _get_session(session_id)
+    if session.mi is None:
+        raise _http_error(409, "E_GDB_UNAVAILABLE", "gdb/mi is not attached to this session")
+    if session.cpu_state == "running":
+        raise _http_error(409, "E_STATE", "target is already running")
+    try:
+        await session.mi.continue_exec()
+    except MIError as exc:
+        raise _mi_http_error(exc) from exc
+    return {"session_id": session_id, "cpu_state": session.cpu_state}
+
+
+@router.post("/session/{session_id}/interrupt")
+async def interrupt_execution(session_id: str) -> dict[str, Any]:
+    """Halt the running target and wait briefly for the stop event."""
+    session = _get_session(session_id)
+    if session.mi is None:
+        raise _http_error(409, "E_GDB_UNAVAILABLE", "gdb/mi is not attached to this session")
+    if session.cpu_state == "halted":
+        return {"session_id": session_id, "cpu_state": session.cpu_state}
+    try:
+        await session.mi.interrupt_exec()
+    except MIError as exc:
+        raise _mi_http_error(exc) from exc
+    await _wait_for_state(session, "halted", _STATE_WAIT_S)
     return {
-        **session.to_dict(),
-        # Populated once a GDB/MI client is attached (see the module docstring).
-        "cpu_state": "unknown",
-        "program_counter": None,
+        "session_id": session_id,
+        "cpu_state": session.cpu_state,
+        "program_counter": session.pc or None,
+        "func": session.func or None,
     }
 
 
 @router.post("/breakpoint", response_model=BreakpointResponse)
 async def set_breakpoint(req: BreakpointRequest) -> BreakpointResponse:
-    """Record a breakpoint request for the session."""
+    """Insert a breakpoint into gdb (or record it when MI is unavailable)."""
     session = _get_session(req.session_id)
 
     address = req.address.strip()
@@ -341,12 +550,23 @@ async def set_breakpoint(req: BreakpointRequest) -> BreakpointResponse:
         raise _http_error(
             400, "E_BAD_INPUT", "address must be 0x-prefixed hex or a symbol name"
         )
+    condition = _valid_condition(req.condition)
 
-    breakpoint = Breakpoint(
-        id=str(uuid.uuid4()),
-        address=address,
-        condition=(req.condition or None),
-    )
+    breakpoint = Breakpoint(id=str(uuid.uuid4()), address=address, condition=condition)
+
+    if session.mi is not None:
+        try:
+            bkpt = await session.mi.insert_breakpoint(address, condition)
+        except MIError as exc:
+            raise _mi_http_error(exc) from exc
+        breakpoint.number = str(bkpt.get("number", ""))
+        breakpoint.location = str(
+            bkpt.get("func") or bkpt.get("at") or bkpt.get("fullname") or ""
+        )
+        breakpoint.gdb_addr = str(bkpt.get("addr", ""))
+        breakpoint.status = "inserted"
+        breakpoint.note = f"inserted as gdb breakpoint #{breakpoint.number}"
+
     session.breakpoints.append(breakpoint)
 
     return BreakpointResponse(
@@ -354,41 +574,51 @@ async def set_breakpoint(req: BreakpointRequest) -> BreakpointResponse:
         address=breakpoint.address,
         status=breakpoint.status,
         note=breakpoint.note,
+        number=breakpoint.number,
+        location=breakpoint.location,
+        gdb_addr=breakpoint.gdb_addr,
     )
 
 
 @router.delete("/breakpoint/{breakpoint_id}")
 async def remove_breakpoint(breakpoint_id: str, session_id: str) -> dict[str, Any]:
-    """Forget a recorded breakpoint."""
+    """Delete the breakpoint from gdb (when inserted) and forget it."""
     session = _get_session(session_id)
-    remaining = [bp for bp in session.breakpoints if bp.id != breakpoint_id]
-    if len(remaining) == len(session.breakpoints):
+    target = next((bp for bp in session.breakpoints if bp.id == breakpoint_id), None)
+    if target is None:
         raise _http_error(404, "E_NOT_FOUND", "breakpoint not found")
-    session.breakpoints = remaining
+
+    if session.mi is not None and target.number:
+        try:
+            await session.mi.delete_breakpoint(target.number)
+        except MIError as exc:
+            raise _mi_http_error(exc) from exc
+
+    session.breakpoints = [bp for bp in session.breakpoints if bp.id != breakpoint_id]
     return {"breakpoint_id": breakpoint_id, "status": "removed"}
 
 
 @router.get("/stream/{session_id}")
 async def debug_stream(session_id: str):
-    """Stream pyOCD output as Server-Sent Events until the session ends."""
+    """Stream logs and MI state events as Server-Sent Events until the session ends."""
     session = _get_session(session_id)
 
     async def event_generator():
-        index = 0
+        last_seq = 0
         elapsed = 0.0
         yield (
-            'event: connected\n'
-            f'data: {{"session_id": "{session_id}", "port": {session.port}}}\n\n'
+            "event: connected\n"
+            f"data: {json.dumps({'session_id': session_id, 'port': session.port, 'mi_attached': session.mi is not None})}\n\n"
         )
         while True:
-            lines = list(session.logs)
-            while index < len(lines):
-                payload = lines[index].replace("\\", "\\\\").replace('"', '\\"')
-                yield f'event: log\ndata: {{"line": "{payload}"}}\n\n'
-                index += 1
+            for seq, name, data in list(session.events):
+                if seq <= last_seq:
+                    continue
+                last_seq = seq
+                yield f"event: {name}\ndata: {json.dumps(data)}\n\n"
 
             if session.status in ("stopped", "failed"):
-                yield f'event: exit\ndata: {{"status": "{session.status}"}}\n\n'
+                yield f'event: exit\ndata: {json.dumps({"status": session.status})}\n\n'
                 return
 
             await asyncio.sleep(_POLL_INTERVAL_S)
