@@ -44,6 +44,7 @@ interface OutlineEntry {
 
 interface EditorApi {
     goToLine(line: number): void
+    refresh(): void
 }
 
 const active = ref<YamlLayer>('hardware')
@@ -92,7 +93,9 @@ const activeMeta = computed(
 function selectLayer(key: YamlLayer) {
     active.value = key
     void nextTick(() => {
-        editorApis[key]?.goToLine(1)
+        const api = editorApis[key]
+        api?.goToLine(1)
+        api?.refresh()
     })
 }
 
@@ -102,8 +105,13 @@ function jumpTo(key: YamlLayer, line: number) {
         const api = editorApis[key]
         if (api) {
             api.goToLine(line)
+            api.refresh()
         } else {
-            requestAnimationFrame(() => editorApis[key]?.goToLine(line))
+            requestAnimationFrame(() => {
+                const api = editorApis[key]
+                api?.goToLine(line)
+                api?.refresh()
+            })
         }
     })
 }
@@ -178,11 +186,18 @@ function onEditorUpdate(key: YamlLayer, value: string) {
                 >下载 YAML</button>
             </div>
             <div class="yaml-editors">
+                <!--
+                  Visibility is driven by the `active` class rather than v-show:
+                  v-for wrappers with patchFlag 0 are skipped by Vue's block-tree
+                  fast path (only the child editors get patched), so v-show never
+                  fires when `active` changes. A dynamic class binding puts the
+                  wrapper into the fragment's dynamicChildren and patches it.
+                -->
                 <div
                     v-for="layer in LAYERS"
-                    v-show="active === layer.key"
                     :key="layer.key"
                     class="yaml-editor-slot"
+                    :class="{ 'slot-active': active === layer.key }"
                 >
                     <YamlEditor
                         :ref="(el) => setEditorRef(layer.key, el)"
@@ -411,7 +426,10 @@ function onEditorUpdate(key: YamlLayer, value: string) {
 .yaml-editor-slot {
     position: absolute;
     inset: 0;
-    display: flex;
+    display: none;
     flex-direction: column;
+}
+.yaml-editor-slot.slot-active {
+    display: flex;
 }
 </style>

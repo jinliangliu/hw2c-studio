@@ -92,7 +92,12 @@ function goToLine(line: number) {
     editorView.focus()
 }
 
-defineExpose({ goToLine })
+/** Re-measure layout after the host was hidden (display:none) and shown again. */
+function refresh() {
+    editorView?.requestMeasure()
+}
+
+defineExpose({ goToLine, refresh })
 </script>
 
 <template>
