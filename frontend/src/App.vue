@@ -25,6 +25,7 @@ import YamlWorkspace from './components/YamlWorkspace.vue'
 import PdfViewer from './components/PdfViewer.vue'
 import LuigiPanel from './components/LuigiPanel.vue'
 import MarketplacePanel from './components/MarketplacePanel.vue'
+import WorkspacePanel from './components/WorkspacePanel.vue'
 import { validate, type PinAssignment } from './composables/ConstraintEngine'
 import { getMcuDocUrls } from './composables/useMcudoc'
 
@@ -66,6 +67,46 @@ const lastBuildRequestId = ref<string | null>(null)
 
 function toggleMarketplace() {
     showMarketplace.value = !showMarketplace.value
+}
+
+// ---- Workspace panel (user-configurable workspaces + Git-versioned output) ----
+interface ActiveWorkspaceInfo {
+    id: string
+    name: string
+    path: string
+}
+const showWorkspace = ref(false)
+const activeWorkspace = ref<ActiveWorkspaceInfo | null>(null)
+
+function toggleWorkspace() {
+    showWorkspace.value = !showWorkspace.value
+}
+
+async function loadActiveWorkspace() {
+    try {
+        const resp = await fetch('/api/workspaces')
+        if (!resp.ok) return
+        const data = await resp.json()
+        const ws = (data.workspaces || []).find((w: ActiveWorkspaceInfo) => w.id === data.active_id)
+        activeWorkspace.value = ws ? { id: ws.id, name: ws.name, path: ws.path } : null
+    } catch { /* backend unavailable — the panel shows the error when opened */ }
+}
+
+function onWorkspaceChanged(snapshot: { active_id: string; workspaces: ActiveWorkspaceInfo[] }) {
+    const ws = snapshot.workspaces.find(w => w.id === snapshot.active_id)
+    activeWorkspace.value = ws ? { id: ws.id, name: ws.name, path: ws.path } : null
+}
+
+/** Current six YAML layers (used by the Workspace panel to generate + commit). */
+function getCurrentLayers(): Record<string, string> {
+    return {
+        hardware: hardwareYamlRef.value,
+        task: taskYamlRef.value,
+        components: componentsYamlRef.value,
+        bind: bindYamlRef.value,
+        params: paramsYamlRef.value,
+        pubsub: pubsubYamlRef.value,
+    }
 }
 
 // ---- Debug ----
@@ -251,6 +292,7 @@ function onKeydown(e: KeyboardEvent) {
 onMounted(() => {
     window.addEventListener('keydown', onKeydown)
     loadEngineHealth()
+    loadActiveWorkspace()
 })
 onUnmounted(() => window.removeEventListener('keydown', onKeydown))
 
@@ -483,6 +525,7 @@ function handleUpdateFlashPartitions(partitions: FlashPartition[]) {
 /** Build a read-only workspace snapshot for Luigi (assistant reads, never writes). */
 function luigiWorkspace() {
     return {
+        workspace: activeWorkspace.value ? { ...activeWorkspace.value } : null,
         mcu: results.value ? { ...hwModel.mcu } : null,
         pins: viewPins.value.map(p => ({ id: p.id, function: p.function, label: p.label, af: p.af })),
         peripherals: viewPeripherals.value.map(p => ({ name: p.name, type: p.type, bus: p.bus })),
@@ -659,6 +702,14 @@ async function luigiFlash() {
             <button class="debug-btn" @click="toggleDebugPanel" title="在线调试">
                 🐛 Debug
             </button>
+            <!-- Workspace button -->
+            <button
+                class="marketplace-btn workspace-btn"
+                @click="toggleWorkspace"
+                :title="activeWorkspace ? '工作区与 Git 版本：' + activeWorkspace.name : '工作区与 Git 版本'"
+            >
+                🗂 工作区
+            </button>
             <!-- Marketplace button -->
             <button class="marketplace-btn" @click="toggleMarketplace" title="Plugin Marketplace">
                 📦 Plugins
@@ -696,6 +747,15 @@ async function luigiFlash() {
         <!-- Marketplace panel -->
         <div v-if="showMarketplace" class="marketplace-overlay" @click.self="toggleMarketplace">
             <MarketplacePanel @load-plugin="handleLoadPlugin" />
+        </div>
+
+        <!-- Workspace panel -->
+        <div v-if="showWorkspace" class="workspace-overlay" @click.self="showWorkspace = false">
+            <WorkspacePanel
+                :layers="getCurrentLayers"
+                @close="showWorkspace = false"
+                @changed="onWorkspaceChanged"
+            />
         </div>
 
         <!-- Debug panel -->
@@ -1225,6 +1285,19 @@ cd hw2c && pip install -e .</code></pre>
     bottom: 0;
     background: rgba(0, 0, 0, 0.5);
     z-index: 1500;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 2rem;
+    overflow-y: auto;
+}
+
+/* ---- Workspace overlay ---- */
+.workspace-overlay {
+    position: fixed;
+    inset: 0;
+    background: rgba(0, 0, 0, 0.55);
+    z-index: 1600;
     display: flex;
     align-items: center;
     justify-content: center;

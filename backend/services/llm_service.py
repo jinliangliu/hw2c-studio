@@ -7,11 +7,18 @@ with each request, or can be set via environment variables.
 
 from __future__ import annotations
 
+import contextvars
 import json
 import os
-from typing import Any, AsyncIterator, List
+import time
+from typing import Any, AsyncIterator, Dict, List, Optional
 
 import httpx
+
+# Context-local sink collecting per-call token usage dicts for the active turn.
+_USAGE_SINK: contextvars.ContextVar[Optional[List[Dict[str, Any]]]] = contextvars.ContextVar(
+    "luigi_usage_sink", default=None,
+)
 
 # Default system prompt for Luigi
 LUIGI_SYSTEM_PROMPT = """You are Luigi, the built-in assistant for HW2C Studio.
@@ -399,14 +406,23 @@ async def _call_llm_once(url: str, headers: dict, payload: dict) -> str | dict[s
         If tools were used and model returned tool_calls: dict with "tool_calls" key
         Otherwise: response content string
     """
+    started = time.monotonic()
     async with httpx.AsyncClient(timeout=60.0) as client:
         resp = await client.post(url, headers=headers, json=payload)
         resp.raise_for_status()
         data = resp.json()
         message = data["choices"][0]["message"]
+        has_tools = bool(message.get("tool_calls"))
+        record_llm_usage(
+            data.get("usage"),
+            payload=payload,
+            response_text=message.get("content") or "",
+            tool_calls=has_tools,
+            duration_ms=int((time.monotonic() - started) * 1000),
+        )
 
         # Check if model wants to call tools (content is often null here)
-        if message.get("tool_calls"):
+        if has_tools:
             return {
                 "tool_calls": message["tool_calls"],
                 "content": message.get("content") or "",
@@ -488,6 +504,14 @@ _MAX_YAML_CHARS = 42000
 def _format_workspace_context(snapshot: dict[str, Any]) -> str:
     """Format the concrete workspace snapshot for the LLM (not just counts)."""
     parts: List[str] = []
+
+    ws_info = snapshot.get("workspace")
+    if isinstance(ws_info, dict) and ws_info.get("name"):
+        parts.append(
+            f"Active workspace: {ws_info.get('name')} (path={ws_info.get('path') or '?'}). "
+            "Generated firmware saved from the Workspace panel is written there and "
+            "committed to a per-project Git repository (versions can be listed/restored)."
+        )
 
     mcu = snapshot.get("mcu") or {}
     if mcu:
@@ -575,3 +599,156 @@ def _format_workspace_context(snapshot: dict[str, Any]) -> str:
         "that are already shown here."
     )
     return "\n".join(parts)
+
+
+# ---------------------------------------------------------------------------
+# Token usage + context analysis (Luigi stats module)
+# ---------------------------------------------------------------------------
+
+def set_usage_sink(sink: List[Dict[str, Any]]):
+    """Route per-call usage records into ``sink`` for the current context."""
+    return _USAGE_SINK.set(sink)
+
+
+def reset_usage_sink(token) -> None:
+    _USAGE_SINK.reset(token)
+
+
+def estimate_tokens(text: str) -> int:
+    """Rough token estimate that works for mixed Chinese/English prompts.
+
+    CJK characters are ~0.9 token each for mainstream tokenizers; ASCII/Latin
+    text averages ~3.6 chars per token. Good enough for a usage gauge, not
+    billing.
+    """
+    if not text:
+        return 0
+    cjk = 0
+    for ch in text:
+        code = ord(ch)
+        if 0x4E00 <= code <= 0x9FFF or 0x3400 <= code <= 0x4DBF or 0x3040 <= code <= 0x30FF:
+            cjk += 1
+    other = len(text) - cjk
+    return max(1, int(cjk * 0.9 + other / 3.6 + 0.5))
+
+
+def record_llm_usage(
+    usage: Any,
+    *,
+    payload: Dict[str, Any],
+    response_text: str = "",
+    tool_calls: bool = False,
+    duration_ms: int = 0,
+    model: str = "",
+) -> None:
+    """Record one LLM call's usage (exact from API, estimated as fallback)."""
+    sink = _USAGE_SINK.get()
+    if sink is None:
+        return
+    entry: Dict[str, Any] = {
+        "model": model or str(payload.get("model") or ""),
+        "duration_ms": int(duration_ms),
+        "tool_calls": bool(tool_calls),
+    }
+    if isinstance(usage, dict) and (
+        usage.get("prompt_tokens") or usage.get("completion_tokens") or usage.get("total_tokens")
+    ):
+        prompt = int(usage.get("prompt_tokens") or 0)
+        completion = int(usage.get("completion_tokens") or 0)
+        entry["prompt_tokens"] = prompt
+        entry["completion_tokens"] = completion
+        entry["total_tokens"] = int(usage.get("total_tokens") or (prompt + completion))
+        entry["estimated"] = False
+        hit = usage.get("prompt_cache_hit_tokens")
+        if not isinstance(hit, int):
+            details = usage.get("prompt_tokens_details")
+            if isinstance(details, dict) and isinstance(details.get("cached_tokens"), int):
+                hit = details["cached_tokens"]
+        if isinstance(hit, int):
+            entry["cached_prompt_tokens"] = hit
+    else:
+        # Some OpenAI-compatible gateways omit `usage`; estimate locally.
+        prompt_text = "\n".join(str(m.get("content") or "") for m in (payload.get("messages") or []))
+        tools_text = json.dumps(payload.get("tools") or [], ensure_ascii=False) if payload.get("tools") else ""
+        prompt = estimate_tokens(prompt_text) + estimate_tokens(tools_text)
+        completion = estimate_tokens(response_text or "")
+        entry["prompt_tokens"] = prompt
+        entry["completion_tokens"] = completion
+        entry["total_tokens"] = prompt + completion
+        entry["estimated"] = True
+    sink.append(entry)
+
+
+def summarize_usage(entries: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    """Aggregate per-call usage records into one turn summary."""
+    if not entries:
+        return None
+    return {
+        "calls": len(entries),
+        "prompt_tokens": sum(int(e.get("prompt_tokens") or 0) for e in entries),
+        "completion_tokens": sum(int(e.get("completion_tokens") or 0) for e in entries),
+        "total_tokens": sum(int(e.get("total_tokens") or 0) for e in entries),
+        "cached_prompt_tokens": sum(int(e.get("cached_prompt_tokens") or 0) for e in entries),
+        "duration_ms": sum(int(e.get("duration_ms") or 0) for e in entries),
+        "estimated": any(bool(e.get("estimated")) for e in entries),
+        "entries": entries[-24:],
+    }
+
+
+def context_window_for(config: Optional["LLMConfig"]) -> int:
+    """Context window (tokens) for the configured model; 128K for unknown."""
+    model = (getattr(config, "model", "") or "").lower()
+    provider = (getattr(config, "provider", "") or "").lower()
+    if any(k in model for k in ("gpt-4o", "gpt-4.1", "o1", "o3", "o4")):
+        return 128_000
+    if "deepseek" in model or provider == "deepseek":
+        return 128_000
+    if "qwen" in model:
+        return 32_768
+    if provider in ("ollama", "vllm"):
+        return 32_768
+    return 128_000
+
+
+def analyze_context(
+    messages: List[Dict[str, Any]],
+    config: Optional["LLMConfig"] = None,
+    tools: Optional[List[Dict[str, Any]]] = None,
+) -> Dict[str, Any]:
+    """Estimate prompt size and break the context down by component."""
+    parts: Dict[str, Dict[str, int]] = {
+        key: {"chars": 0, "tokens": 0}
+        for key in ("system", "workspace", "history", "message", "tools")
+    }
+    last_user_idx = -1
+    for i, m in enumerate(messages):
+        if m.get("role") == "user":
+            last_user_idx = i
+
+    for i, m in enumerate(messages):
+        content = str(m.get("content") or "")
+        role = m.get("role")
+        if role == "system":
+            key = "workspace" if content.startswith("Current workspace context:") else "system"
+        elif i == last_user_idx:
+            key = "message"
+        else:
+            key = "history"
+        parts[key]["chars"] += len(content)
+        parts[key]["tokens"] += estimate_tokens(content)
+
+    if tools:
+        text = json.dumps(tools, ensure_ascii=False)
+        parts["tools"]["chars"] = len(text)
+        parts["tools"]["tokens"] = estimate_tokens(text)
+
+    total_tokens = sum(p["tokens"] for p in parts.values())
+    window = context_window_for(config)
+    return {
+        "context_window": window,
+        "estimated_prompt_tokens": total_tokens,
+        "used_pct": round(total_tokens / window * 100, 2) if window else 0.0,
+        "chars": sum(p["chars"] for p in parts.values()),
+        "messages": len(messages),
+        "breakdown": parts,
+    }

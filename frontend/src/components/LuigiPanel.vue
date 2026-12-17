@@ -57,12 +57,74 @@ interface AgentTask {
     next_hint?: string
 }
 
+interface UsageCallEntry {
+    model?: string
+    prompt_tokens?: number
+    completion_tokens?: number
+    total_tokens?: number
+    duration_ms?: number
+    cached_prompt_tokens?: number
+    estimated?: boolean
+    tool_calls?: boolean
+}
+
+interface TurnUsage {
+    calls: number
+    prompt_tokens: number
+    completion_tokens: number
+    total_tokens: number
+    duration_ms?: number
+    cached_prompt_tokens?: number
+    estimated?: boolean
+    entries?: UsageCallEntry[]
+}
+
+interface ContextPart {
+    chars: number
+    tokens: number
+}
+
+interface ContextStats {
+    context_window: number
+    estimated_prompt_tokens: number
+    used_pct: number
+    chars: number
+    messages: number
+    breakdown: Record<string, ContextPart>
+}
+
+interface StatsRecord {
+    at: string
+    model: string
+    prompt_tokens: number
+    completion_tokens: number
+    total_tokens: number
+    cached_tokens: number
+    duration_ms: number
+    calls: number
+    estimated: boolean
+}
+
+interface LuigiStats {
+    requests: number
+    calls: number
+    prompt_tokens: number
+    completion_tokens: number
+    total_tokens: number
+    cached_tokens: number
+    duration_ms: number
+    records: StatsRecord[]
+    lastContext: ContextStats | null
+}
+
 interface ChatMessage {
     id: number
     role: 'user' | 'assistant' | 'notice'
     text: string
     /** Progress trace of tool calls executed by the agent for this reply. */
     steps?: AgentStep[]
+    /** Token usage of the turn that produced this reply (LLM mode only). */
+    usage?: TurnUsage
     /** When set, this assistant message carries an inline confirmation card. */
     proposal?: Proposal
     /** Confirmation card state: null = pending, 'confirmed' | 'cancelled' | 'done' */
@@ -78,6 +140,7 @@ interface ChatMessage {
 }
 
 interface WorkspaceSnapshot {
+    workspace?: { id?: string; name?: string; path?: string } | null
     mcu: Record<string, unknown> | null
     pins: Record<string, unknown>[]
     peripherals: Record<string, unknown>[]
@@ -188,6 +251,119 @@ const atBottom = ref(true)
 const minimapTicks = ref<MapTick[]>([])
 const minimapViewport = ref({ top: 0, height: 0 })
 let minimapRaf = 0
+
+// ---- Token usage + context analysis stats ----
+const STATS_KEY = 'hw2c-studio.luigi.stats'
+const showStats = ref(false)
+
+function emptyStats(): LuigiStats {
+    return {
+        requests: 0, calls: 0, prompt_tokens: 0, completion_tokens: 0,
+        total_tokens: 0, cached_tokens: 0, duration_ms: 0,
+        records: [], lastContext: null,
+    }
+}
+
+const stats = ref<LuigiStats>(emptyStats())
+
+function loadStats() {
+    try {
+        const raw = localStorage.getItem(STATS_KEY)
+        if (!raw) return
+        const stored = JSON.parse(raw)
+        if (stored && typeof stored === 'object') {
+            stats.value = {
+                ...emptyStats(),
+                ...stored,
+                records: Array.isArray(stored.records) ? stored.records.slice(-40) : [],
+            }
+        }
+    } catch { /* corrupt or unavailable storage — start clean */ }
+}
+
+watch(stats, () => {
+    try {
+        localStorage.setItem(STATS_KEY, JSON.stringify(stats.value))
+    } catch { /* ignore */ }
+}, { deep: true })
+
+function clearStats() {
+    stats.value = emptyStats()
+}
+
+function toggleStats() {
+    showStats.value = !showStats.value
+    if (showStats.value) showSettings.value = false
+}
+
+function fmtTok(n?: number | null): string {
+    const v = Number(n || 0)
+    if (v >= 1_000_000) return `${(v / 1_000_000).toFixed(2)}M`
+    if (v >= 1000) return `${(v / 1000).toFixed(1)}k`
+    return String(v)
+}
+
+function fmtMs(ms?: number | null): string {
+    const v = Number(ms || 0)
+    return v >= 1000 ? `${(v / 1000).toFixed(1)}s` : `${v}ms`
+}
+
+const ctxParts = computed(() => {
+    const b = stats.value.lastContext?.breakdown
+    if (!b) return []
+    const labels: Array<[string, string]> = [
+        ['system', '系统提示'], ['workspace', '工作区上下文'],
+        ['history', '历史对话'], ['message', '当前提问'], ['tools', '工具定义'],
+    ]
+    return labels.map(([key, label]) => ({
+        key, label,
+        chars: b[key]?.chars || 0,
+        tokens: b[key]?.tokens || 0,
+    }))
+})
+
+function mergeUsage(acc: TurnUsage | null, add?: TurnUsage | null): TurnUsage | null {
+    if (!add) return acc
+    if (!acc) return { ...add, entries: [...(add.entries || [])] }
+    return {
+        calls: acc.calls + (add.calls || 0),
+        prompt_tokens: acc.prompt_tokens + (add.prompt_tokens || 0),
+        completion_tokens: acc.completion_tokens + (add.completion_tokens || 0),
+        total_tokens: acc.total_tokens + (add.total_tokens || 0),
+        duration_ms: (acc.duration_ms || 0) + (add.duration_ms || 0),
+        cached_prompt_tokens: (acc.cached_prompt_tokens || 0) + (add.cached_prompt_tokens || 0),
+        estimated: !!acc.estimated || !!add.estimated,
+        entries: [...(acc.entries || []), ...(add.entries || [])].slice(-24),
+    }
+}
+
+function recordStats(usage: TurnUsage | null, context: ContextStats | null, model: string) {
+    if (!usage && !context) return
+    const s = stats.value
+    if (usage && usage.calls > 0) {
+        s.requests += 1
+        s.calls += usage.calls
+        s.prompt_tokens += usage.prompt_tokens || 0
+        s.completion_tokens += usage.completion_tokens || 0
+        s.total_tokens += usage.total_tokens || 0
+        s.cached_tokens += usage.cached_prompt_tokens || 0
+        s.duration_ms += usage.duration_ms || 0
+        s.records = [...s.records, {
+            at: nowIso(),
+            model: model || usage.entries?.[0]?.model || '—',
+            prompt_tokens: usage.prompt_tokens || 0,
+            completion_tokens: usage.completion_tokens || 0,
+            total_tokens: usage.total_tokens || 0,
+            cached_tokens: usage.cached_prompt_tokens || 0,
+            duration_ms: usage.duration_ms || 0,
+            calls: usage.calls,
+            estimated: !!usage.estimated,
+        }].slice(-40)
+    }
+    if (context && typeof context.estimated_prompt_tokens === 'number') {
+        s.lastContext = context
+    }
+}
 
 // ---- LLM Configuration ----
 interface LLMConfig {
@@ -313,6 +489,7 @@ function saveLLMConfig() {
 function toggleSettings() {
     showSettings.value = !showSettings.value
     if (showSettings.value) {
+        showStats.value = false
         loadLLMConfig()
         refreshServerConfig()
     }
@@ -561,6 +738,8 @@ interface AgentFinal {
     proposal?: Proposal | null
     task?: AgentTask
     mode?: string
+    usage?: TurnUsage | null
+    context?: ContextStats | null
 }
 
 async function requestAgentClassic(
@@ -737,6 +916,10 @@ async function send() {
             scheduleMinimap()
         }
         let data = await requestAgent(requestBody, followIfAtBottom, controller.signal)
+        let usageAcc: TurnUsage | null = mergeUsage(null, data.usage)
+        let lastContext: ContextStats | null = data.context || null
+        let modelUsed = llmConfig.value.model
+        if (data.usage?.entries?.[0]?.model) modelUsed = String(data.usage.entries[0].model)
         // Resumable task loop: the backend returns task.status === 'continue'
         // when a round ended on a budget hard stop. Keep the same assistant
         // reply (no extra user bubble) and continue until done/awaiting/blocked.
@@ -751,6 +934,9 @@ async function send() {
                 task: contTask,
                 continue_task: true,
             }, followIfAtBottom, controller.signal)
+            usageAcc = mergeUsage(usageAcc, data.usage)
+            if (data.context) lastContext = data.context
+            if (data.usage?.entries?.[0]?.model) modelUsed = String(data.usage.entries[0].model)
         }
 
         const msg: ChatMessage = {
@@ -759,6 +945,8 @@ async function send() {
             text: data.reply || '（没有回答）',
             at: nowIso(),
         }
+        if (usageAcc) msg.usage = usageAcc
+        recordStats(usageAcc, lastContext, modelUsed)
         const steps = data.task?.steps?.length ? data.task.steps : liveSteps.value
         if (steps.length) msg.steps = steps.map(s => ({ ...s }))
         if (data.proposal) {
@@ -975,6 +1163,7 @@ let logObserver: ResizeObserver | undefined
 onMounted(() => {
     reduceMotion.value = window.matchMedia('(prefers-reduced-motion: reduce)').matches
     loadPersisted()
+    loadStats()
     nextTick(autoGrow)
     window.addEventListener('keydown', onGlobalKeydown)
     nextTick(() => {
@@ -1246,6 +1435,18 @@ defineExpose({ open: openPanel, close: closePanel })
                 <button
                     class="icon-btn"
                     type="button"
+                    title="用量与上下文统计"
+                    aria-label="用量与上下文统计"
+                    :class="{ active: showStats }"
+                    @click="toggleStats"
+                >
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                        <path d="M4 20V10M10 20V4M16 20v-7M22 20H2" />
+                    </svg>
+                </button>
+                <button
+                    class="icon-btn"
+                    type="button"
                     title="设置"
                     aria-label="设置"
                     @click="toggleSettings"
@@ -1397,6 +1598,61 @@ defineExpose({ open: openPanel, close: closePanel })
             </div>
         </div>
 
+        <!-- Token usage + context analysis panel -->
+        <div v-if="showStats" class="stats-panel">
+            <div class="settings-header">
+                <h4>用量与上下文统计</h4>
+                <button class="close-settings" type="button" aria-label="关闭统计" @click="showStats = false">&times;</button>
+            </div>
+
+            <div v-if="stats.lastContext" class="stats-ctx">
+                <div class="stats-ctx-head">
+                    <span>上下文占用（估算）</span>
+                    <strong>
+                        {{ fmtTok(stats.lastContext.estimated_prompt_tokens) }} / {{ fmtTok(stats.lastContext.context_window) }} tokens
+                        · {{ stats.lastContext.used_pct }}%
+                    </strong>
+                </div>
+                <div class="stats-bar" role="progressbar" :aria-valuenow="stats.lastContext.used_pct" aria-valuemin="0" aria-valuemax="100">
+                    <div class="stats-bar-fill" :style="{ width: Math.min(100, stats.lastContext.used_pct) + '%' }"></div>
+                </div>
+                <ul class="stats-parts">
+                    <li v-for="p in ctxParts" :key="p.key">
+                        <span class="part-name">{{ p.label }}</span>
+                        <span class="part-tokens">{{ fmtTok(p.tokens) }} tok</span>
+                        <span class="part-chars">{{ p.chars }} 字符</span>
+                    </li>
+                </ul>
+                <div class="stats-ctx-foot">{{ stats.lastContext.messages }} 条消息；字符/token 为本地估算，实际消耗以 API 返回为准。</div>
+            </div>
+            <div v-else class="stats-empty">开启 LLM 模式并发送消息后，这里会显示上下文占用分析。</div>
+
+            <div class="stats-grid">
+                <div class="stat-cell"><span>请求</span><strong>{{ stats.requests }}</strong></div>
+                <div class="stat-cell"><span>模型调用</span><strong>{{ stats.calls }}</strong></div>
+                <div class="stat-cell"><span>输入 Tokens</span><strong>{{ fmtTok(stats.prompt_tokens) }}</strong></div>
+                <div class="stat-cell"><span>输出 Tokens</span><strong>{{ fmtTok(stats.completion_tokens) }}</strong></div>
+                <div class="stat-cell"><span>合计 Tokens</span><strong>{{ fmtTok(stats.total_tokens) }}</strong></div>
+                <div class="stat-cell"><span>缓存命中</span><strong>{{ fmtTok(stats.cached_tokens) }}</strong></div>
+                <div class="stat-cell"><span>累计耗时</span><strong>{{ fmtMs(stats.duration_ms) }}</strong></div>
+                <div class="stat-cell"><span>平均耗时</span><strong>{{ stats.requests ? fmtMs(stats.duration_ms / stats.requests) : '—' }}</strong></div>
+            </div>
+
+            <div class="stats-recent-head">
+                <span>最近请求</span>
+                <button class="stats-clear" type="button" :disabled="!stats.requests && !stats.lastContext" @click="clearStats">清空统计</button>
+            </div>
+            <ul v-if="stats.records.length" class="stats-records">
+                <li v-for="(r, i) in [...stats.records].reverse().slice(0, 8)" :key="i" class="stats-rec">
+                    <span class="rec-time">{{ fmtTime(r.at) }}</span>
+                    <span class="rec-model">{{ r.model }}</span>
+                    <span class="rec-tokens">{{ fmtTok(r.prompt_tokens) }} → {{ fmtTok(r.completion_tokens) }} · {{ fmtTok(r.total_tokens) }}</span>
+                    <span class="rec-meta">{{ r.calls }} 次 · {{ fmtMs(r.duration_ms) }}<template v-if="r.estimated"> · 估算</template></span>
+                </li>
+            </ul>
+            <div v-else class="stats-empty small">暂无 LLM 用量记录。</div>
+        </div>
+
         <!-- Message log + minimap rail -->
         <div class="luigi-log-wrap">
             <div ref="logRef" class="luigi-log" @scroll="onLogScroll">
@@ -1490,7 +1746,7 @@ defineExpose({ open: openPanel, close: closePanel })
                     >
                         <summary>
                             <span class="trace-title">执行过程</span>
-                            <span class="trace-meta">{{ msg.steps.length }} 步<template v-if="msg.steps.some(s => s.status === 'error')"> · 含重试</template></span>
+                            <span class="trace-meta">{{ msg.steps.length }} 步<template v-if="msg.steps.some(s => s.status === 'error')"> · 含重试</template><template v-if="msg.usage"> · {{ fmtTok(msg.usage.total_tokens) }} tokens</template></span>
                         </summary>
                         <ol class="agent-steps">
                             <li v-for="(s, i) in msg.steps" :key="i" :class="s.status">
@@ -1787,6 +2043,97 @@ defineExpose({ open: openPanel, close: closePanel })
     color: var(--green);
     margin: 0;
 }
+
+/* ============ Token usage + context stats panel ============ */
+.stats-panel {
+    background: var(--bg-input);
+    border-bottom: 1px solid var(--border);
+    padding: 0.75rem 1rem;
+    max-height: 46vh;
+    overflow-y: auto;
+    display: flex;
+    flex-direction: column;
+    gap: 0.6rem;
+}
+.stats-ctx {
+    background: var(--bg-card);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 8px 9px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+}
+.stats-ctx-head {
+    display: flex; align-items: baseline; justify-content: space-between; gap: 8px;
+    font-size: 0.72rem; color: var(--text-dim);
+}
+.stats-ctx-head strong { color: var(--text); font-size: 0.72rem; font-weight: 600; }
+.stats-bar {
+    height: 6px; border-radius: 3px;
+    background: rgba(148, 163, 184, .18);
+    overflow: hidden;
+}
+.stats-bar-fill {
+    height: 100%; border-radius: 3px;
+    background: linear-gradient(90deg, #3b82f6, #10b981);
+    transition: width .2s ease;
+}
+.stats-parts {
+    list-style: none; margin: 0; padding: 0;
+    display: grid; grid-template-columns: 1fr 1fr; gap: 2px 10px;
+}
+.stats-parts li {
+    display: flex; align-items: baseline; gap: 6px;
+    font-size: 0.68rem; color: var(--text-dim);
+}
+.part-name { color: var(--text); flex: 1; }
+.part-tokens { font-variant-numeric: tabular-nums; color: #93c5fd; }
+.part-chars { opacity: .7; font-variant-numeric: tabular-nums; min-width: 46px; text-align: right; }
+.stats-ctx-foot { font-size: 0.64rem; color: var(--text-dim); opacity: .75; line-height: 1.5; }
+.stats-empty { font-size: 0.72rem; color: var(--text-dim); line-height: 1.6; }
+.stats-empty.small { font-size: 0.68rem; }
+.stats-grid {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 6px;
+}
+.stat-cell {
+    background: var(--bg-card);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 5px 7px;
+    display: flex; flex-direction: column; gap: 2px;
+    min-width: 0;
+}
+.stat-cell span { font-size: 0.62rem; color: var(--text-dim); white-space: nowrap; }
+.stat-cell strong { font-size: 0.78rem; color: var(--text); font-variant-numeric: tabular-nums; }
+.stats-recent-head {
+    display: flex; align-items: center; justify-content: space-between;
+    font-size: 0.7rem; color: var(--text-dim); font-weight: 600;
+}
+.stats-clear {
+    border: 1px solid var(--border); border-radius: 4px;
+    background: transparent; color: var(--text-dim);
+    font-size: 0.65rem; padding: 2px 7px; cursor: pointer;
+}
+.stats-clear:hover:not(:disabled) { color: var(--red); border-color: var(--red); }
+.stats-clear:disabled { opacity: .4; cursor: not-allowed; }
+.stats-records {
+    list-style: none; margin: 0; padding: 0;
+    display: flex; flex-direction: column; gap: 3px;
+}
+.stats-rec {
+    display: flex; align-items: baseline; gap: 7px; flex-wrap: wrap;
+    font-size: 0.68rem; color: var(--text-dim);
+    padding: 4px 6px; border-radius: 5px;
+    background: var(--bg-card);
+    border: 1px solid rgba(45, 55, 72, .6);
+}
+.rec-time { font-variant-numeric: tabular-nums; opacity: .8; }
+.rec-model { color: var(--text); font-weight: 600; }
+.rec-tokens { color: #93c5fd; font-variant-numeric: tabular-nums; }
+.rec-meta { margin-left: auto; opacity: .75; }
 
 /* ============ Floating FAB ============ */
 .luigi-fab {

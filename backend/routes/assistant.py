@@ -27,7 +27,15 @@ from pydantic import BaseModel, Field
 from typing import Any, Callable, Dict, Optional, List
 
 from services.assistant_service import handle_message
-from services.llm_service import LLMConfig
+from services.llm_service import (
+    TOOL_DEFINITIONS,
+    LLMConfig,
+    analyze_context,
+    build_messages,
+    reset_usage_sink,
+    set_usage_sink,
+    summarize_usage,
+)
 from services import llm_config_store, remote_import
 from services.remote_import import RemoteImportError
 from services.luigi_agent import (
@@ -91,6 +99,10 @@ class ChatResponse(BaseModel):
     out_of_scope: Optional[str] = None
     mode: str = "rule"  # "rule" or "llm"
     task: Optional[Dict[str, Any]] = None
+    # Token accounting (exact from the provider, estimated as fallback) and
+    # context-size analysis for the request that produced this reply.
+    usage: Optional[Dict[str, Any]] = None
+    context: Optional[Dict[str, Any]] = None
 
 
 async def _handle_url_message(url: str) -> ChatResponse:
@@ -204,14 +216,29 @@ async def _run_chat(
             task["status"] = "running"
             task["next_hint"] = ""
             task.setdefault("steps", [])
-            reply, proposal = await run_llm_turn(
-                user_message=llm_message,
-                workspace=workspace,
-                conversation_history=req.conversation_history,
-                config=config,
-                task=task,
-                emit=emit,
-                continuation=continuation,
+            sink: List[Dict[str, Any]] = []
+            usage_token = set_usage_sink(sink)
+            try:
+                reply, proposal = await run_llm_turn(
+                    user_message=llm_message,
+                    workspace=workspace,
+                    conversation_history=req.conversation_history,
+                    config=config,
+                    task=task,
+                    emit=emit,
+                    continuation=continuation,
+                )
+            finally:
+                reset_usage_sink(usage_token)
+            usage = summarize_usage(sink)
+            context = analyze_context(
+                build_messages(
+                    user_message=llm_message,
+                    workspace_snapshot=workspace,
+                    conversation_history=req.conversation_history,
+                ),
+                config,
+                TOOL_DEFINITIONS,
             )
             need_more = bool(task.pop("_need_more", False))
             if need_more:
@@ -232,6 +259,8 @@ async def _run_chat(
                 out_of_scope=None,
                 mode="llm",
                 task=task,
+                usage=usage,
+                context=context,
             )
         except Exception as e:
             # Fall back to rule mode on LLM error
