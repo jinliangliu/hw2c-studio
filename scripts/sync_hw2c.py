@@ -12,12 +12,14 @@ upstream hw2c changes, refresh the snapshot with:
 Only runtime source/assets are copied (parser, generator, models, templates,
 static, tools, tests, examples, docs without generated diagrams, metadata
 files).  Build outputs, ``output/``, caches, local session folders and VCS
-metadata of the upstream repo are never copied.
+metadata of the upstream repo are never copied, and docs are scrubbed of
+developer machine paths / device serials (see ``sanitize_docs``).
 """
 
 from __future__ import annotations
 
 import argparse
+import re
 import shutil
 import sys
 from pathlib import Path
@@ -67,6 +69,36 @@ def _looks_like_hw2c(path: Path) -> bool:
     return (path / "parser").is_dir() and (path / "generator").is_dir()
 
 
+# Upstream review logs can mention a developer's machine path or a USB-serial
+# device serial.  Scrub those from documentation text on every refresh so the
+# vendored snapshot stays safe to publish; engine code is never modified.
+_SANITIZE_PATTERNS = (
+    (re.compile(r"C:/Users/[A-Za-z0-9._-]+/"), "~/"),
+    (re.compile(r"SER=[A-Za-z0-9]{6,}"), "SER=<redacted>"),
+    # USB device instance id: ...VID_xxxx+PID_xxxx+<device serial>
+    (re.compile(r"(VID_[0-9A-Fa-f]{4}\+PID_[0-9A-Fa-f]{4}\+)[A-Za-z0-9]+"), r"\1<redacted>"),
+)
+
+
+def sanitize_docs() -> int:
+    """Return the number of documentation files changed by the scrub."""
+    docs_root = TARGET / "docs"
+    if not docs_root.is_dir():
+        return 0
+    changed = 0
+    for path in docs_root.rglob("*"):
+        if not path.is_file() or path.suffix.lower() not in (".md", ".txt", ".rst"):
+            continue
+        original = path.read_text(encoding="utf-8")
+        text = original
+        for pattern, repl in _SANITIZE_PATTERNS:
+            text = pattern.sub(repl, text)
+        if text != original:
+            path.write_text(text, encoding="utf-8", newline="")
+            changed += 1
+    return changed
+
+
 def sync(src: Path) -> tuple[int, int]:
     src = src.resolve()
     if src == TARGET.resolve():
@@ -107,6 +139,7 @@ def sync(src: Path) -> tuple[int, int]:
         for item in staging.iterdir():
             shutil.move(str(item), str(TARGET / item.name))
         _ = copied
+        _ = sanitize_docs()
     finally:
         shutil.rmtree(staging, ignore_errors=True)
 

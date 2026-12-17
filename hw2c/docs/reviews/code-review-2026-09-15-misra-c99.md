@@ -840,7 +840,7 @@ test_main_c_keeps_rtos_object_creation_after_tick_dependent_init`
 | 该 DAPLink 是 **CMSIS-DAP v2** | `USB\VID_0D28&PID_0204&MI_00` = `[001] CMSIS-DAP`，驱动 `winusb.inf`；`MI_01` = CDC(COM3)；`MI_03` = HID 兼容接口 |
 | 固件**没有 MSC 接口** | 无 USB 大容量存储设备 → **拖拽烧录不可用** |
 | 本机 OpenOCD **无法使用它** | 该构建只编入 `hid` 后端：`cmsis-dap backend usb` 被判为非法参数；`auto` 落到 TCP；`hid` 能找到设备但 `WriteFile 0x00000057 (ERROR_INVALID_PARAMETER)` |
-| ✅ **解法：pyOCD** | 隔离 venv `C:/Users/pc/.workbuddy/binaries/python/envs/default` + `pyocd 0.45.1`（含 `libusb-package`），走 WinUSB 批量接口 |
+| ✅ **解法：pyOCD** | 隔离 venv `~/.workbuddy/binaries/python/envs/default` + `pyocd 0.45.1`（含 `libusb-package`），走 WinUSB 批量接口 |
 | 额外需要器件包 | pyOCD 内置无 STM32G0，需 `pyocd pack install STM32G0B1RETx`（下载 `Keil.STM32G0xx_DFP` 2.1.0），目标名 **`stm32g0b1retx`** |
 
 实测：`pyocd list` → `USB [001] CMSIS-DAP  4485EDE7`；`DAP IDCODE = 0x0bc11477`（Cortex-M0+）。

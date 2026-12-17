@@ -22,12 +22,25 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 WEB_ROOT = HERE.parent.parent
 BACKEND = WEB_ROOT / "backend"
-HW2C_ROOT = WEB_ROOT.parent / "hw2c"
+
+
+def _resolve_hw2c_root() -> Path:
+    """Mirror backend/paths.py: env override -> bundled hw2c/ -> sibling ../hw2c."""
+    env_root = os.environ.get("HW2C_ROOT")
+    if env_root:
+        return Path(env_root).resolve()
+    bundled = WEB_ROOT / "hw2c"
+    if (bundled / "parser").is_dir() and (bundled / "generator").is_dir():
+        return bundled
+    return (WEB_ROOT.parent / "hw2c").resolve()
+
+
+HW2C_ROOT = _resolve_hw2c_root()
 
 # Both must be true for the stdio server to import hw2c's pure functions.
 PROBE = "import mcp; from mcp_server.server import create_server; create_server()"
-# The generator is a separate subprocess and needs the hw2c dependency set.
-# On this machine the MCP-capable Python does NOT have jinja2.
+# The generator runs as a separate subprocess and needs hw2c's dependency set;
+# the MCP-capable Python may not have jinja2 installed.
 BUILD_PROBE = "import jinja2, yaml, pydantic"
 
 
@@ -146,11 +159,14 @@ def main() -> int:
         )
         return 4
 
-    hw2c_root = Path(HW2C_ROOT)
+    hw2c_root = HW2C_ROOT
     if not (hw2c_root / "generator" / "schemas").is_dir():
-        env_root = __import__("os").environ.get("HW2C_ROOT")
-        if env_root:
-            hw2c_root = Path(env_root).resolve()
+        print(
+            f"ERROR: hw2c engine not found at {hw2c_root}. Run "
+            "'python scripts/sync_hw2c.py' from the repo root or set HW2C_ROOT.",
+            file=sys.stderr,
+        )
+        return 6
 
     work_root = Path(tempfile.gettempdir()) / "hw2c-mcp-builds"
     pyocd_bin, pyocd_python = _pyocd_setup(python)
