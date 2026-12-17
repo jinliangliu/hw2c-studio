@@ -27,6 +27,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import json
+import re
 import time
 import uuid
 from typing import Any, Callable, Dict, List, Optional, Tuple
@@ -41,8 +42,8 @@ from services.remote_import import RemoteImportError
 # Limits
 # ---------------------------------------------------------------------------
 
-_MAX_STEPS = 6            # LLM calls per user message (covers tool loops + repairs)
-_VALIDATION_BUDGET = 3    # explicit run_validation calls per turn
+_MAX_STEPS = 8            # LLM calls per user message (covers tool loops + repairs)
+_VALIDATION_BUDGET = 6    # explicit run_validation calls per turn
 _BUILD_BUDGET = 1         # run_build calls per turn (slow: generate + compile)
 _REPAIR_BUDGET = 2        # forced apply_workspace_config repairs per turn
 _BUILD_TIMEOUT_S = 150
@@ -56,6 +57,17 @@ _FORCED_APPLY = {"type": "function", "function": {"name": "apply_workspace_confi
 _SERVER_TOOLS = ("run_validation", "run_build")
 _PENDING_CARD_HINTS = ("确认卡", "提交的配置改动", "配置改动如下", "下面是配置")
 _MAX_LAYER_BYTES = 256 * 1024
+# Replies that tell the user some layers were not validated. When the final
+# apply_workspace_config passes the merged-layer engine preflight, that caveat
+# is stale and must be corrected before showing the card.
+_UNVALIDATED_CAVEAT = re.compile(
+    r"未(?:重新)?(?:跑|跑过|经)?校验|未经校验|尚未校验|未验证|"
+    r"校验(?:次数|额度|调用次数|配额).{0,8}(?:用尽|用完|已用|耗尽)"
+)
+_PREFLIGHT_CLEARED_NOTE = (
+    "\n\n（说明：提交前引擎已对合并后的全部六层配置完成预检并通过，"
+    "包括对话中提到的尚未单独校验的层。）"
+)
 
 _LAYER_ALIASES: Dict[str, str] = {
     "hardware_yaml": "hardware", "hardware": "hardware",
@@ -656,7 +668,9 @@ async def run_llm_turn(
                             outputs[p["id"]] = _json_tool_result({
                                 "ok": False,
                                 "error": "run_validation budget exhausted for this turn; "
-                                         "proceed with apply_workspace_config or answer the user",
+                                         "apply_workspace_config is still engine-preflighted on "
+                                         "all merged layers — submit your proposal or answer the "
+                                         "user instead of asking for more validation",
                             })
                             state["last_error"] = "run_validation 本轮次数已用完，需要继续校验"
                             continue
@@ -770,6 +784,8 @@ async def run_llm_turn(
                     )
                 proposal["params"]["engine_checked"] = True
                 reply = content or f"我可以{proposal['label']}，请在确认卡中确认后执行。"
+                if _UNVALIDATED_CAVEAT.search(reply):
+                    reply = reply.rstrip() + _PREFLIGHT_CLEARED_NOTE
                 return reply, proposal
 
             if proposal is not None:

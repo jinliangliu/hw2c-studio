@@ -544,3 +544,55 @@ def test_continue_task_blocked_after_max_rounds_without_calling_llm(monkeypatch)
     assert body["mode"] == "llm"
     assert body["task"]["status"] == "blocked"
     assert "上限" in body["reply"]
+
+
+def test_validation_budget_allows_more_than_three_calls(monkeypatch) -> None:
+    from fastapi.testclient import TestClient
+    from app import app
+
+    overrides = json.dumps({"task_yaml": TASK_YAML}, ensure_ascii=False)
+    val_call = {
+        "content": "",
+        "tool_calls": [{
+            "id": "call_v",
+            "type": "function",
+            "function": {"name": "run_validation", "arguments": overrides},
+        }],
+    }
+    good = _tool_call_payload(_valid_args(), content="校验通过，提交配置。")
+    fake, calls = _fake_call_sequence([val_call, val_call, val_call, val_call, good])
+    monkeypatch.setattr("services.luigi_agent.call_llm", fake)
+
+    with TestClient(app) as client:
+        resp = client.post("/api/assistant/chat", json={
+            "message": "配置番茄时钟",
+            "workspace": {"has_yaml": True, "yaml_layers": {"task": "app_tasks: []\n"}},
+            "llm_config": {"provider": "deepseek", "api_key": "test"},
+        })
+    body = resp.json()
+    assert body["proposal"]["action"] == "apply_config"
+    assert len(calls) == 5
+    tool_msgs = [m for m in calls[4]["messages"] if m.get("role") == "tool"]
+    assert len(tool_msgs) == 4
+    assert not any("budget exhausted" in str(m.get("content")) for m in tool_msgs)
+
+
+def test_preflight_note_clears_unvalidated_caveat(monkeypatch) -> None:
+    from fastapi.testclient import TestClient
+    from app import app
+
+    caveat = "本轮校验调用次数已用尽，bind/params 的改动未经校验，我会在提案中标注这一点。"
+    good = _tool_call_payload(_valid_args(), content=caveat)
+    fake, _calls = _fake_call_sequence([good])
+    monkeypatch.setattr("services.luigi_agent.call_llm", fake)
+
+    with TestClient(app) as client:
+        resp = client.post("/api/assistant/chat", json={
+            "message": "配置番茄时钟",
+            "workspace": {"has_yaml": True, "yaml_layers": {"task": "app_tasks: []\n"}},
+            "llm_config": {"provider": "deepseek", "api_key": "test"},
+        })
+    body = resp.json()
+    assert body["proposal"]["action"] == "apply_config"
+    assert "预检并通过" in body["reply"]
+    assert "六层" in body["reply"]

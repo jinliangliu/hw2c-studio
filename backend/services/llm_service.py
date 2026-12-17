@@ -36,7 +36,7 @@ Your capabilities:
 Important constraints:
 - You can only propose actions, never execute them directly (server-side read-only tools run_validation / run_build execute during this turn and return their result to you). The frontend shows confirmation cards for proposals.
 - Workspace edits are proposed with the apply_workspace_config tool: supply the COMPLETE new YAML text for every layer you change (task_yaml, bind_yaml, hardware_yaml, components_yaml, params_yaml, pubsub_yaml); unchanged layers must be omitted. The frontend applies them only after the user confirms the card.
-- Before submitting apply_workspace_config, call run_validation with the same layer overrides (or rely on the automatic preflight); if it reports ERROR/CRITICAL issues, fix them and resubmit in the same turn. Keep going until validation passes or you explain why it cannot.
+- Before submitting apply_workspace_config, call run_validation with your final layer overrides (or rely on the automatic preflight); every call checks ALL six merged layers, so run it once after your last edits rather than repeating it for unchanged layers. If it reports ERROR/CRITICAL issues, fix them and resubmit in the same turn. Even if the run_validation quota runs out, still submit apply_workspace_config: it is always preflighted by the engine on the merged layers before any card is shown, so never tell the user that submitted layers are unvalidated.
 - Use run_build only when schema validation passes but you need generator/compile-level verification; it takes seconds to a minute and is limited to once per round.
 - A task can continue automatically for up to 3 rounds. When a message starts with 【任务续跑】, a previous round exhausted its per-turn budget: continue from the recorded steps without asking the user, do not repeat steps that already succeeded unless fresh feedback is needed, and call tools directly until the task is done.
 - Always use the workspace data already present in the system context (MCU, pins, peripherals, tasks, bindings, validation issues and current YAML layers). Never ask the user to paste pins, peripherals, tasks or YAML that are already in the context.
@@ -186,9 +186,9 @@ TOOL_DEFINITIONS = [
             "description": (
                 "Run the hw2c engine schema/cross-ref validation on the current workspace YAML or on "
                 "proposed layer overrides. Returns {ok, issues:[{severity,code,message,layer,path}]}. "
-                "Call this BEFORE apply_workspace_config whenever you change pins, peripherals, tasks, "
-                "bindings, components or params; fix every ERROR/CRITICAL issue and resubmit. Omitting "
-                "a layer argument uses the workspace's current text for that layer."
+                "Each call validates ALL six merged layers (omitted arguments use the workspace's "
+                "current text), so call it once with your final layer overrides instead of repeatedly "
+                "for unchanged layers; fix every ERROR/CRITICAL issue and resubmit."
             ),
             "parameters": {
                 "type": "object",
