@@ -1,0 +1,13 @@
+version: 1
+hardware: hardware.yaml
+task: task.yaml
+
+peripheral_assign:
+  - peripheral: flash
+    task: flash_test_task
+    role: storage
+
+interrupt:
+  - pin: PC13
+    component: btn
+    event: EXTI13

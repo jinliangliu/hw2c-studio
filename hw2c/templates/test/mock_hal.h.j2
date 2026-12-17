@@ -1,0 +1,1054 @@
+#ifndef MOCK_HAL_H
+#define MOCK_HAL_H
+
+#include <stdint.h>
+#include <stdbool.h>
+#include <stddef.h>
+
+/* ======================================================================
+ * CMSIS‑like definitions
+ * ====================================================================== */
+#define __IO       volatile
+#define __I        volatile const
+#define __O        volatile
+#define __WEAK     __attribute__((weak))
+#define STM32G0B1xx
+
+/* ======================================================================
+ * CMSIS register mock structures (for unit-testing bootloader modules)
+ * ====================================================================== */
+
+/* --- CRC ---
+ *
+ * ⚠️ 这不是普通寄存器模型，而是**行为模型**：`mock_crc_feed()` 会真的按
+ * CR/POL/INIT 算 CRC，`mock_crc_read()` 会把 REV_OUT 作用在返回值上。
+ *
+ * 为什么必须有行为：`CRC->DR = x` 是一次裸存储，主机上没法拦截，所以
+ * 被测代码若直接写寄存器，就只能在 mock 里"什么都不算"。那样一来
+ * "用 mock 算的期望值 去 校验 被测代码用 mock 算的值"就成了恒真断言 ——
+ * 主机永远全绿。这里栽过一次：`boot_crc.c` 的 REV_IN 错成 0b01 且漏掉
+ * 终值异或，主机测试过、真机上引导器永远拒绝所有镜像。
+ * 所以给 CRC 数据通路开了 `HW2C_CRC_FEED/READ` 缝，接到下面这两个函数上。
+ *
+ * 语义按真实硅片建模（STM32G0B1RET6 上实测四种 REV_IN 逐一核对过）：
+ *   - CRC 核是 **MSB-first（不反射）**；每写一个 32-bit 字先按 REV_IN 变形
+ *   - REV_IN：0b00 不变形 / 0b01 按字节位反转 / 0b10 按半字位反转 / 0b11 整字位反转
+ *   - REV_OUT=1 只影响**读 DR** 的返回值（核心内部状态不变）
+ *   - RESET 位写 1 把内部状态复位到 INIT，且**自清**
+ *   - INIT 复位值 0xFFFFFFFF，POL 复位值 0x04C11DB7（外设默认就是这两个，
+ *     生成代码不写它们；mock 若给 0，主机与真机算出来的 CRC 必然不同）
+ *   - **外设不能做终值异或**，软件侧要自己补
+ */
+typedef struct {
+    __IO uint32_t DR;
+    __IO uint32_t IDR;
+    __IO uint32_t CR;
+    uint32_t _reserved;
+    __IO uint32_t INIT;
+    __IO uint32_t POL;
+} CRC_TypeDef;
+
+#define CRC_BASE    (0x40023000UL)
+extern volatile CRC_TypeDef *CRC;
+
+#define CRC_CR_RESET      0x00000001U
+#define CRC_CR_POLYSIZE_0 0x00000008U
+#define CRC_CR_POLYSIZE_1 0x00000010U
+#define CRC_CR_REV_IN_0   0x00000020U
+#define CRC_CR_REV_IN_1   0x00000040U
+#define CRC_CR_REV_OUT    0x00000080U
+
+#define MOCK_CRC_INIT_RESET_VALUE  0xFFFFFFFFU
+#define MOCK_CRC_POL_RESET_VALUE   0x04C11DB7U
+
+/* CRC 行为模型：喂一个 32-bit 字；返回按 REV_OUT 处理过的当前值 */
+uint32_t mock_crc_feed(uint32_t word);
+uint32_t mock_crc_read(void);
+/* 把内部状态复位到 INIT（对应硬件 CR.RESET 位的效果，见 mock_hal.c 的建模限制） */
+void     mock_crc_reset(void);
+/* 测试用：绕开 REV_OUT 读内部状态，便于与已知向量对齐 */
+uint32_t mock_crc_get_raw(void);
+/* 对一段字节流做一次完整计算（按 32-bit 小端字读取，补终值异或），供 KAT 期望值使用 */
+uint32_t mock_crc_calc(const uint8_t *data, uint32_t len);
+
+/* --- PWR --- */
+typedef struct {
+    __IO uint32_t CR1;
+    uint32_t _reserved[6];
+    __IO uint32_t SR1;
+} PWR_TypeDef;
+
+extern volatile PWR_TypeDef *PWR;
+
+#define PWR_CR1_DBP    0x00000100U
+
+/* --- RCC --- */
+typedef struct {
+    __IO uint32_t CR;
+    __IO uint32_t ICSR;
+    __IO uint32_t CFGR;
+    __IO uint32_t PLLCFGR;
+    uint32_t _reserved0;
+    __IO uint32_t AHBENR;
+    __IO uint32_t APBENR1;
+    __IO uint32_t APBENR2;
+    __IO uint32_t CSR;
+} RCC_TypeDef;
+
+#define RCC_BASE    (0x40021000UL)
+extern volatile RCC_TypeDef *RCC;
+
+#define RCC_AHBENR_CRCEN     0x00001000U
+#define RCC_APBENR1_PWREN    0x10000000U
+/* RTCAPBEN 是 bit 10 —— 曾错写成 0x00200000（bit 21）。位号错不会让主机测试
+ * 报错（mock 自洽），但任何"断言某时钟位被打开"的用例就在断言一个不存在的位。 */
+#define RCC_APBENR1_RTCAPBEN 0x00000400U
+#define RCC_CSR_LSION        0x00000001U
+#define RCC_CSR_LSIRDY       0x00000002U
+#define RCC_CSR_IWDGRSTF     0x20000000U
+
+/* --- TAMP --- */
+typedef struct {
+    __IO uint32_t CR1;
+    __IO uint32_t CR2;
+    uint32_t _reserved0;
+    __IO uint32_t FLTCR;
+    uint32_t _reserved1[3];
+    __IO uint32_t SCR;
+    uint32_t _reserved2;
+    __IO uint32_t IER;
+    __IO uint32_t SR;
+    __IO uint32_t MISR;
+    uint32_t _reserved3;
+    __IO uint32_t SCR2;
+    uint32_t _reserved4[16];
+    /* BKP0R..BKP4R —— **只有 5 个**，与真实硅片一致。
+     *
+     * RM0444 §31.1: "5 backup registers"；§31.6.8: 偏移 0x100 + 4*x, x = 0..4。
+     * vendored 的 `stm32g0b1xx.h` 里 `TAMP_TypeDef` 也正好止于 BKP4R。
+     *
+     * ⚠️ 这里**曾经**开满到 BKP31R，并附了一段"开满更安全"的理由 —— 那段
+     * 理由方向搞反了：mock 凭空造出硅片上不存在的寄存器，等于让被测代码
+     * 与替身共享同一个错误假设。P3 的 `drv_fota` 往 BKP5R..BKP9R 写元数据，
+     * 主机上全绿（字段齐全、读写都对），目标上直接编不过；若绕过编译，
+     * 这些地址落在保留区，写入**静默不生效**，只有跨复位才看得出来。
+     * 这正是 A9（mock 让测试失效）最贵的一种：它让"测试通过"与"能用"
+     * 彻底脱钩。开满不设防，只把缺陷推后。
+     *
+     * 护栏：`generator/tests/test_bootloader_host_tests.py` 的
+     * `test_mock_tamp_matches_vendored_cmsis` 会解析两侧头文件，
+     * 断言备份寄存器数量一致。 */
+    __IO uint32_t BKP0R;
+    __IO uint32_t BKP1R;
+    __IO uint32_t BKP2R;
+    __IO uint32_t BKP3R;
+    __IO uint32_t BKP4R;
+} TAMP_TypeDef;
+
+#define TAMP_BASE   (0x4000B000UL)
+extern volatile TAMP_TypeDef *TAMP;
+
+/* --- SCB --- */
+typedef struct {
+    __I  uint32_t CPUID;
+    __IO uint32_t ICSR;
+    __IO uint32_t VTOR;
+    __IO uint32_t AIRCR;
+    __IO uint32_t SCR;
+} SCB_TypeDef;
+
+#define SCB_BASE    (0xE000ED00UL)
+extern volatile SCB_TypeDef *SCB;
+
+/* --- NVIC --- */
+typedef struct {
+    __IO uint32_t ISER[8];
+    uint32_t _reserved0[24];
+    __IO uint32_t ICER[8];
+    uint32_t _reserved1[24];
+    __IO uint32_t ICPR[8];
+} NVIC_TypeDef;
+
+#define NVIC_BASE   (0xE000E100UL)
+extern volatile NVIC_TypeDef *NVIC;
+
+/* --- SysTick --- */
+typedef struct {
+    __IO uint32_t CTRL;
+    __IO uint32_t LOAD;
+    __IO uint32_t VAL;
+} SysTick_TypeDef;
+
+#define SysTick_BASE    (0xE000E010UL)
+extern volatile SysTick_TypeDef *SysTick;
+
+/* --- CMSIS intrinsic stubs --- */
+static inline void __disable_irq(void) {}
+static inline void __set_MSP(uint32_t sp) { (void)sp; }
+static inline void __DSB(void) {}
+static inline void __ISB(void) {}
+
+/* ======================================================================
+ * GPIO stubs
+ * ====================================================================== */
+typedef uint32_t GPIO_TypeDef;
+
+#define GPIOA  ((GPIO_TypeDef *)0)
+#define GPIOB  ((GPIO_TypeDef *)0)
+#define GPIOC  ((GPIO_TypeDef *)0)
+#define GPIOD  ((GPIO_TypeDef *)0)
+#define GPIOE  ((GPIO_TypeDef *)0)
+#define GPIOF  ((GPIO_TypeDef *)0)
+
+#define GPIO_PIN_0   ((uint16_t)0x0001)
+#define GPIO_PIN_1   ((uint16_t)0x0002)
+#define GPIO_PIN_2   ((uint16_t)0x0004)
+#define GPIO_PIN_3   ((uint16_t)0x0008)
+#define GPIO_PIN_4   ((uint16_t)0x0010)
+#define GPIO_PIN_5   ((uint16_t)0x0020)
+#define GPIO_PIN_6   ((uint16_t)0x0040)
+#define GPIO_PIN_7   ((uint16_t)0x0080)
+#define GPIO_PIN_8   ((uint16_t)0x0100)
+#define GPIO_PIN_9   ((uint16_t)0x0200)
+#define GPIO_PIN_10  ((uint16_t)0x0400)
+#define GPIO_PIN_11  ((uint16_t)0x0800)
+#define GPIO_PIN_12  ((uint16_t)0x1000)
+#define GPIO_PIN_13  ((uint16_t)0x2000)
+#define GPIO_PIN_14  ((uint16_t)0x4000)
+#define GPIO_PIN_15  ((uint16_t)0x8000)
+#define GPIO_PIN_SET   ((uint16_t)0x0001)    /* 兼容 HAL_GPIO_WritePin 宏 */
+#define GPIO_PIN_RESET ((uint16_t)0x0000)
+
+typedef uint16_t GPIO_PinState;  /* for HAL_GPIO_ReadPin */
+
+typedef struct {
+    uint32_t Pin;
+    uint32_t Mode;
+    uint32_t Pull;
+    uint32_t Speed;
+    uint32_t Alternate;
+} GPIO_InitTypeDef;
+
+#define GPIO_MODE_OUTPUT_PP     1
+#define GPIO_MODE_INPUT         6
+#define GPIO_MODE_IT_RISING     7
+#define GPIO_MODE_IT_FALLING    2
+#define GPIO_MODE_IT_RISING_FALLING  8
+#define GPIO_MODE_AF_OD         3
+#define GPIO_MODE_AF_PP         4
+#define GPIO_MODE_ANALOG        5
+#define GPIO_NOPULL             0
+#define GPIO_PULLUP             1
+#define GPIO_SPEED_FREQ_LOW     2
+#define GPIO_SPEED_FREQ_HIGH    3
+
+#define __HAL_RCC_GPIOA_CLK_ENABLE()
+#define __HAL_RCC_GPIOB_CLK_ENABLE()
+#define __HAL_RCC_GPIOC_CLK_ENABLE()
+#define __HAL_RCC_GPIOD_CLK_ENABLE()
+#define __HAL_RCC_GPIOE_CLK_ENABLE()
+#define __HAL_RCC_GPIOF_CLK_ENABLE()
+#define __HAL_RCC_SYSCFG_CLK_ENABLE()
+#define __HAL_RCC_RTC_ENABLE()
+
+/* ======================================================================
+ * NVIC stubs
+ * ====================================================================== */
+typedef int32_t IRQn_Type;
+
+#define EXTI0_1_IRQn    0
+#define EXTI2_3_IRQn    1
+#define EXTI4_15_IRQn   2
+#define RTC_TAMP_IRQn   3
+
+/* ======================================================================
+ * RCC stubs
+ * ====================================================================== */
+ /* HAL status type (used by RTC init) */
+typedef uint32_t HAL_StatusTypeDef;
+/* For test builds, provide a stub HAL_GetTick */
+uint32_t HAL_GetTick(void);
+/* Advance/reset the mock HAL tick (default 0) for time-based tests */
+void mock_tick_advance(uint32_t ms);
+void mock_tick_reset(void);
+
+#define RCC_RTCCLKSOURCE_LSI     1   /* or actual value from HAL, not critical */
+#define RTC_OUTPUT_POLARITY_HIGH 0   /* dummy */
+#define RTC_OUTPUT_TYPE_OPENDRAIN 0  /* dummy */
+
+typedef struct {
+    uint32_t OscillatorType;
+    uint32_t HSIState;
+    uint32_t HSICalibrationValue;
+    uint32_t LSEState;
+    uint32_t LSIState;
+    struct {
+        uint32_t PLLState;
+    } PLL;
+} RCC_OscInitTypeDef;
+
+typedef struct {
+    uint32_t ClockType;
+    uint32_t SYSCLKSource;
+    uint32_t AHBCLKDivider;
+    uint32_t APB1CLKDivider;
+} RCC_ClkInitTypeDef;
+
+typedef struct {
+    uint32_t PeriphClockSelection;
+    uint32_t RTCClockSelection;
+} RCC_PeriphCLKInitTypeDef;
+
+#define RCC_OSCILLATORTYPE_HSI   0
+#define RCC_HSI_ON               1
+#define RCC_HSICALIBRATION_DEFAULT 0x10
+#define RCC_PLL_NONE             0
+#define RCC_CLOCKTYPE_HCLK       1
+#define RCC_CLOCKTYPE_SYSCLK     2
+#define RCC_CLOCKTYPE_PCLK1      4
+#define RCC_SYSCLKSOURCE_HSI     0
+#define RCC_SYSCLK_DIV1          0
+#define RCC_HCLK_DIV1            0
+
+#define RCC_OSCILLATORTYPE_LSE   1
+#define RCC_OSCILLATORTYPE_LSI   2
+#define RCC_LSE_ON               1
+#define RCC_LSE_OFF              0
+#define RCC_LSI_ON               1
+#define RCC_RTCCLKSOURCE_LSE     1
+#define RCC_PERIPHCLK_RTC        1
+
+/* ======================================================================
+ * RTC stubs
+ * ====================================================================== */
+typedef void RTC_TypeDef;
+#define RTC  ((RTC_TypeDef *)0)
+
+typedef struct {
+    uint32_t HourFormat;
+    uint32_t AsynchPrediv;
+    uint32_t SynchPrediv;
+    uint32_t OutPut;
+} RTC_InitTypeDef;
+
+typedef struct {
+    RTC_TypeDef    *Instance;
+    RTC_InitTypeDef Init;
+} RTC_HandleTypeDef;
+
+typedef struct {
+    uint32_t Seconds;
+    uint32_t Minutes;
+    uint32_t Hours;
+    uint32_t SubSeconds;
+} RTC_TimeTypeDef;
+
+typedef struct {
+    uint32_t Date;
+    uint32_t Month;
+    uint32_t Year;
+} RTC_DateTypeDef;
+
+#define RTC_HOURFORMAT_24           0
+#define RTC_OUTPUT_DISABLE          0
+#define RTC_FORMAT_BIN              0
+#define RTC_WAKEUPCLOCK_RTCCLK_DIV16 0
+#define RTC_SMOOTHCALIB_PERIOD_32SEC 0
+#define RTC_SMOOTHCALIB_PLUSPULSES_RESET 0
+
+/* ======================================================================
+ * I2C stubs
+ * ====================================================================== */
+typedef void I2C_TypeDef;
+typedef struct {
+    I2C_TypeDef    *Instance;
+} I2C_HandleTypeDef;
+
+/* ======================================================================
+ * SPI stubs
+ * ====================================================================== */
+typedef void SPI_TypeDef;
+typedef struct {
+    SPI_TypeDef *Instance;
+} SPI_HandleTypeDef;
+
+/* ======================================================================
+ * TIM stubs
+ * ====================================================================== */
+typedef struct {
+    volatile uint32_t CR1;
+    volatile uint32_t CR2;
+    volatile uint32_t SMCR;
+    volatile uint32_t DIER;
+    volatile uint32_t SR;
+    volatile uint32_t EGR;
+    volatile uint32_t CCMR1;
+    volatile uint32_t CCMR2;
+    volatile uint32_t CCER;
+    volatile uint32_t CNT;
+    volatile uint32_t PSC;
+    volatile uint32_t ARR;
+    volatile uint32_t RCR;
+    volatile uint32_t CCR[4];
+    volatile uint32_t BDTR;
+} TIM_TypeDef;
+
+typedef struct {
+    TIM_TypeDef *Instance;
+    struct {
+        uint32_t Prescaler;
+        uint32_t Period;
+        uint32_t CounterMode;
+        uint32_t ClockDivision;
+        uint32_t AutoReloadPreload;
+    } Init;
+} TIM_HandleTypeDef;
+
+/* PWM additional types */
+typedef struct {
+    uint32_t OCMode;
+    uint32_t Pulse;
+    uint32_t OCPolarity;
+    uint32_t OCFastMode;
+    uint32_t OCIdleState;
+} TIM_OC_InitTypeDef;
+
+/* Shared mock timer instance (all test TUs see the same registers) */
+extern TIM_TypeDef mock_tim2_dev;
+#define TIM1    (&mock_tim2_dev)
+#define TIM2    (&mock_tim2_dev)
+#define TIM3    (&mock_tim2_dev)
+
+/* Timer constants used by drv_pwm */
+#define TIM_CHANNEL_1                   0x0000U
+#define TIM_CHANNEL_2                   0x0004U
+#define TIM_CHANNEL_3                   0x0008U
+#define TIM_CHANNEL_4                   0x000CU
+#define TIM_OCMODE_PWM1                 0x0060U
+#define TIM_OCPOLARITY_HIGH             0x0000U
+#define TIM_OCPOLARITY_LOW              0x0002U
+#define TIM_OCFAST_DISABLE              0x0000U
+#define TIM_OCIDLESTATE_RESET           0x0000U
+#define TIM_COUNTERMODE_UP              0x0000U
+#define TIM_CLOCKDIVISION_DIV1          0x0000U
+#define TIM_AUTORELOAD_PRELOAD_DISABLE  0x0000U
+#define TIM_AUTORELOAD_PRELOAD_ENABLE   0x0040U
+#define TIM_COUNTERMODE_CENTERALIGNED1  0x0040U
+
+/* TIM1 (advanced timer) control bits used by drv_foc_motor */
+#define TIM_CR1_CEN      0x0001U
+#define TIM_CR1_CMS_1    0x0040U
+#define TIM_CR1_ARPE     0x0080U
+#define TIM_CCMR1_OC1PE  0x0002U
+#define TIM_CCMR1_OC2PE  0x0200U
+#define TIM_CCMR2_OC3PE  0x0002U
+#define TIM_CCER_CC1E    0x0001U
+#define TIM_CCER_CC1NE   0x0004U
+#define TIM_CCER_CC2E    0x0010U
+#define TIM_CCER_CC2NE   0x0040U
+#define TIM_CCER_CC3E    0x0100U
+#define TIM_CCER_CC3NE   0x0400U
+#define TIM_BDTR_MOE     0x8000U
+#define TIM_BDTR_AOE     0x0200U
+#define TIM_EGR_UG       0x0001U
+
+#define __HAL_RCC_TIM1_CLK_ENABLE()     ((void)0)
+
+#define __HAL_TIM_SET_COMPARE(__HANDLE__, __CHANNEL__, __COMPARE__) \
+    ((__HANDLE__)->Instance->CCR[((uint32_t)(__CHANNEL__) >> 2U)] = (uint32_t)(__COMPARE__))
+#define __HAL_TIM_SET_AUTORELOAD(__HANDLE__, __AUTO__) \
+    ((__HANDLE__)->Instance->ARR = (uint32_t)(__AUTO__))
+
+#define __HAL_RCC_TIM2_CLK_ENABLE()     ((void)0)
+#define __HAL_RCC_TIM3_CLK_ENABLE()     ((void)0)
+
+/* ======================================================================
+ * IWDG stubs
+ * ====================================================================== */
+
+/* 寄存器模型：bootloader 在跳转 App 前会直接写 `IWDG->KR` 刷新看门狗
+ * （它不能用 HAL —— 那一刻 HAL 还未初始化）。因此 IWDG 必须是**真的寄存器
+ * 模型**而不是 `((void *)0)`，否则 boot_jump.c 在 TEST 构建里根本编不过。 */
+typedef struct {
+    __IO uint32_t KR;      /* Key register：0xAAAA 刷新，0x5555 解锁，0xCCCC 启动 */
+    __IO uint32_t PR;      /* Prescaler */
+    __IO uint32_t RLR;     /* Reload */
+    __IO uint32_t SR;      /* Status */
+    __IO uint32_t WINR;    /* Window */
+} IWDG_TypeDef;
+
+#define IWDG_BASE   (0x40003000UL)
+extern volatile IWDG_TypeDef *IWDG;
+
+typedef struct {
+    uint32_t Prescaler;
+    uint32_t Reload;
+    uint32_t Window;
+} IWDG_InitTypeDef;
+
+typedef struct {
+    IWDG_TypeDef     *Instance;
+    IWDG_InitTypeDef Init;
+} IWDG_HandleTypeDef;
+
+#define IWDG_PRESCALER_256    6
+#define IWDG_WINDOW_DISABLE   0x0FFF
+
+HAL_StatusTypeDef HAL_IWDG_Init(IWDG_HandleTypeDef *hiwdg);
+HAL_StatusTypeDef HAL_IWDG_Refresh(IWDG_HandleTypeDef *hiwdg);
+
+/* ======================================================================
+ * Flash register model + 512 KB RAM 镜像 (FOTA / bootloader)
+ *
+ * 为什么要有寄存器模型与真实语义，而不是几个 no-op 函数：
+ * 原先 HAL_FLASH_Program / HAL_FLASHEx_Erase 只做计数、什么也不写。于是
+ * "尾仓到底写没写对""擦除有没有擦到该擦的那一页""忘了先擦除就编程"这类
+ * 问题在主机上**结构上无法被发现** —— 又一个 A9（mock 太宽容 ⇒ 测试无效）。
+ *
+ * 现在模型带真语义：
+ *   · 擦除 → 整页写 0xFF；
+ *   · 双字编程 → 按位 1→0（`cur & want`），若要求写的位置已经是 0 就报错
+ *     （真实硬件会置 PGERR 并留下中间结果，这正是"未擦写"的现场）；
+ *   · 未解锁 / 非双字类型 / 非 8 字节对齐 / 越界 → 一律报错。
+ * 计数器接口保留，现有用例不受影响。
+ * ====================================================================== */
+
+#define MOCK_FLASH_BASE        0x08000000UL
+#define MOCK_FLASH_PAGE_SIZE   2048U
+#define MOCK_FLASH_MAX_KB      512U
+
+/* CMSIS 也定义了同名宏；主机侧用同一数值，便于被测代码不加分支。 */
+#ifndef FLASH_BASE
+#define FLASH_BASE             MOCK_FLASH_BASE
+#endif
+
+typedef struct {
+    __IO uint32_t ACR;
+    __IO uint32_t _reserved0[3];
+    __IO uint32_t KEYR;
+    __IO uint32_t OPTR;
+    __IO uint32_t SR;
+    __IO uint32_t CR;
+} FLASH_TypeDef;
+extern volatile FLASH_TypeDef *FLASH;
+
+/* DBANK 选项位。名字与位号**必须**与 vendored 的 `stm32g0b1xx.h` 一致：
+ *
+ *     FLASH_OPTR_DUAL_BANK_Pos = 21U
+ *     FLASH_OPTR_DUAL_BANK_Msk = 0x1UL << 21
+ *
+ * 早先这里写的是 `FLASH_OPTR_DBANK_BIT (1UL << 15)`，注释还断言"CMSIS 头
+ * 没有给这一位起名字"—— **两句都是错的**。真实的头既有名字、位号也是 21
+ * （HAL 自己也用 `FLASH_OPTR_DUAL_BANK` 作 `OB_DUAL_BANK_VALUE` 的掩码）。
+ * 于是生成码在主机上读 bit15（保留位，恒 0）→ 永远判定单 bank，
+ * 而目标上根本编不过（2026-09-17 的编译自检才把它暴露出来）。
+ *
+ * 为什么会错到这里：mock 是"主机上一份独立实现"，它一旦自己发明宏名与位号，
+ * 就与被测代码共享了同一个错误假设，测试全绿而目标编不过 —— A9 的典型形态。
+ * 护栏：`generator/tests/test_bootloader_host_tests.py` 里的
+ * `test_mock_derived_macros_match_vendored_cmsis` 会解析两侧源文件并逐位比对。
+ *
+ * ⚠️ 读的是**运行期器件状态**而不是猜配置：双 bank 与否由选项字节决定，
+ * 运行时读它才能两种页号布局都对。 */
+#define FLASH_OPTR_DUAL_BANK_Pos  21U
+#define FLASH_OPTR_DUAL_BANK_Msk  (0x1UL << FLASH_OPTR_DUAL_BANK_Pos)
+#define FLASH_OPTR_DUAL_BANK      FLASH_OPTR_DUAL_BANK_Msk
+
+/* 器件容量（对应 CMSIS 的 FLASHSIZE 寄存器）。主机上用一个可写变量顶替
+ * 只读地址 —— 语义相同（"读器件容量"），只是存储位置不同。 */
+extern uint32_t mock_flash_size_kb;
+#define FLASH_SIZE             ((uint32_t)mock_flash_size_kb << 10)
+
+/* 与真实 HAL 对齐：`stm32g0xx_hal_flash.h` 里
+ *     #define FLASH_TYPEPROGRAM_DOUBLEWORD  FLASH_CR_PG
+ * 而 `FLASH_CR_PG` 是 bit0（= 0x1）。这里**曾经**写 0x02U：mock 的
+ * `HAL_FLASH_Program` 只拿它跟自己比，所以"自洽但都错"，主机上看不出来，
+ * 目标上则因为生成码把它直接传给真 HAL 而语义偏离（真 HAL 用它当 CR 位掩码）。
+ * 与上面 DBANK 位号是同一类问题，见那条注释与护栏测试。 */
+#define FLASH_TYPEPROGRAM_DOUBLEWORD  0x00000001U
+
+/* FLASH_CR 的 LOCK 位（bit31）。**必须与 CMSIS 一致**，因为它不是 mock 的内部
+ * 记账，而是"当前 Flash 控制器是否上锁"这个**真实可读的运行期状态**：
+ * HAL_FLASH_Unlock() 自己就是靠读这一位判断"要不要写密钥序列"的，
+ * 而元数据模块（fota_meta.c）靠它做到"不改动调用方的锁状态"。
+ * 位号/位掩码的命名与 true real 的 `stm32g0b1xx.h` 逐字对齐，
+ * 护栏见 test_bootloader_host_tests.py::test_mock_flash_bit_names_exist_in_vendored_cmsis。 */
+#define FLASH_CR_LOCK_Pos             31U
+#define FLASH_CR_LOCK_Msk             (0x1UL << FLASH_CR_LOCK_Pos)
+#define FLASH_CR_LOCK                 FLASH_CR_LOCK_Msk
+#define FLASH_FLAG_EOP                0x00000001U
+#define FLASH_FLAG_WRPERR             0x00000010U
+#define FLASH_FLAG_PGERR              0x00000004U
+
+/* 与 CMSIS 一致：FLASH_BANK_1 = FLASH_CR_MER1(bit2)、FLASH_BANK_2 = FLASH_CR_MER2(bit15) */
+#define FLASH_BANK_1                  0x00000004U
+#define FLASH_BANK_2                  0x00008000U
+
+typedef struct {
+    uint32_t TypeErase;
+    uint32_t Banks;
+    uint32_t Page;
+    uint32_t NbPages;
+} FLASH_EraseInitTypeDef;
+
+#define FLASH_TYPEERASE_PAGES     0x00U
+#define FLASH_TYPEERASE_MASS      0x01U
+
+/* 查询 Flash 控制器当前是否上锁（真实硬件上就是 FLASH_CR 的 LOCK 位）。
+ * 用途：让"某个函数不该改动静悄悄地锁状态"成为可断言的性质，
+ * 而不是靠"反正后面还能写进去"间接推断。 */
+bool mock_flash_is_locked(void);
+
+HAL_StatusTypeDef HAL_FLASH_Unlock(void);
+HAL_StatusTypeDef HAL_FLASH_Lock(void);
+HAL_StatusTypeDef HAL_FLASH_Program(uint32_t TypeProgram, uint32_t Address, uint64_t Data);
+HAL_StatusTypeDef HAL_FLASHEx_Erase(FLASH_EraseInitTypeDef *pEraseInit, uint32_t *PageError);
+
+/* ---- 测试用观察 / 注入接口 ---- */
+
+/** 复位：镜像整片 0xFF、计数器归零、重新上锁、DBANK 回默认、容量回 512 KB。 */
+void mock_flash_reset(void);
+
+/**
+ * @brief 把 512 KB Flash 存储建立**在它真实的地址上**（0x08000000）。
+ *
+ * 真机上 Flash 是内存映射的，所以生成码里 `memcpy(dst, (const void*)addr, n)`
+ * 是正确写法（`drv_fota` 的读回路径正是如此）。主机上那块地址默认没有东西，
+ * 同一行代码会直接段错误。把模型的存储放到真实地址，生成码就一行都不用为
+ * 测试改 —— 这是"替身只替换介质、不改语义"的要求。
+ *
+ * 惰性调用：任何一次 `mock_flash_*` 访问都会先建立它，因此多数测试不需要
+ * 显式调用。**依赖"按地址直接取 Flash"的测试必须显式调用并检查返回值** ——
+ * 失败时访问器仍可用（退回内部数组），但直接按地址取会崩。
+ *
+ * @return 1 = 已映射到真实地址；0 = 该地址不可用（退回了内部数组）。
+ */
+int mock_flash_map(void);
+
+/** @brief 存储是否真的位于 0x08000000（见 mock_flash_map）。 */
+int mock_flash_is_mapped(void);
+
+/** 512 KB 镜像起点（直接读写，用于逐字节比对）。 */
+uint8_t *mock_flash_base(void);
+
+/** 读一个字节（越界返回 0xFF）。 */
+uint8_t mock_flash_peek(uint32_t addr);
+
+/** 绕过 Flash 语义直接埋数据 —— 用来构造"非擦除态"等前置条件。 */
+void mock_flash_poke(uint32_t addr, uint8_t val);
+
+/** 设置 DBANK 选项位（1 = 双 bank 布局，0 = 单 bank）。 */
+void mock_flash_set_dbank(uint32_t enabled);
+
+/** 当前 DBANK 状态。 */
+uint32_t mock_flash_get_dbank(void);
+
+/** 覆盖器件容量（KB），用于模拟非 512 KB 的型号。 */
+void mock_flash_set_size_kb(uint32_t kb);
+
+bool     mock_flash_get_erase_called(void);
+uint32_t mock_flash_get_program_count(void);
+uint32_t mock_flash_get_erase_count(void);
+/** 累计失败的编程 / 擦除次数 —— "操作被拒绝"与"操作成功"必须能区分。 */
+uint32_t mock_flash_get_program_fail(void);
+uint32_t mock_flash_get_erase_fail(void);
+
+/* ======================================================================
+ * Common HAL constants
+ * ====================================================================== */
+#define HAL_OK      0
+#define HAL_ERROR   1
+#define HAL_TIMEOUT 2
+
+/* ======================================================================
+ * FreeRTOS stubs
+ * ====================================================================== */
+typedef void * QueueHandle_t;
+typedef void * SemaphoreHandle_t;
+typedef uint32_t TickType_t;
+typedef void * TaskHandle_t;
+typedef uint32_t BaseType_t;
+
+#define pdFALSE        0
+#define pdTRUE         1
+#define pdPASS         1
+#define portMAX_DELAY  0xFFFFFFFF
+#define pdMS_TO_TICKS(ms) ((TickType_t)(ms))
+
+typedef enum {
+    eNoAction,
+    eSetBits
+} eNotifyAction;
+
+/* FreeRTOS functions */
+QueueHandle_t xQueueCreate(uint32_t length, uint32_t itemSize);
+/* Failure injection: make the next xQueueCreate() return NULL (heap
+ * exhaustion).  Also resets the call counter. */
+void mock_xQueueCreate_fail_next(int enable);
+int mock_xQueueCreate_call_count(void);
+BaseType_t xQueueReceive(QueueHandle_t queue, void *buffer, TickType_t wait);
+BaseType_t xQueueSend(QueueHandle_t queue, const void *item, TickType_t wait);
+BaseType_t xQueueSendFromISR(QueueHandle_t queue, const void *item, BaseType_t *pxWoken);
+BaseType_t xTaskNotify(TaskHandle_t task, uint32_t value, eNotifyAction action);
+BaseType_t xTaskNotifyFromISR(TaskHandle_t task, uint32_t value, eNotifyAction action, BaseType_t *pxWoken);
+void portYIELD_FROM_ISR(BaseType_t xWoken);
+void taskENTER_CRITICAL(void);
+void taskEXIT_CRITICAL(void);
+void *pvPortMalloc(size_t size);
+void vPortFree(void *ptr);
+void vTaskDelay(TickType_t ticks);
+
+/* Semaphore stubs (for CLI driver) */
+SemaphoreHandle_t xSemaphoreCreateBinary(void);
+BaseType_t xSemaphoreGiveFromISR(SemaphoreHandle_t sem, BaseType_t *pxHigherPriorityTaskWoken);
+BaseType_t xSemaphoreTake(SemaphoreHandle_t sem, TickType_t xTicksToWait);
+
+/* Task info stubs (for CLI built-in commands) */
+TickType_t xTaskGetTickCount(void);
+uint32_t xPortGetFreeHeapSize(void);
+void vTaskList(char *pcWriteBuffer);
+
+/* CMSIS system reset stub */
+void NVIC_SystemReset(void);
+
+/* ======================================================================
+ * Mock verification helpers
+ * ====================================================================== */
+#define MAX_GPIO_PINS  16
+
+void mock_HAL_GPIO_Init_reset(void);
+bool mock_HAL_GPIO_Init_called(void);
+uint32_t mock_HAL_GPIO_Init_get_count(void);
+uint32_t mock_HAL_GPIO_Init_get_pin(uint32_t index);
+uint32_t mock_HAL_GPIO_Init_get_mode(uint32_t index);
+
+void mock_HAL_RTC_Init_reset(void);
+bool mock_HAL_RTC_Init_called(void);
+
+void mock_HAL_I2C_Init_reset(void);
+bool mock_HAL_I2C_Init_called(void);
+
+void mock_HAL_NVIC_EnableIRQ_reset(void);
+bool mock_HAL_NVIC_EnableIRQ_called_with(IRQn_Type IRQn);
+
+/* ======================================================================
+ * HAL function prototypes (stubs)
+ * ====================================================================== */
+void HAL_GPIO_Init(GPIO_TypeDef *GPIOx, GPIO_InitTypeDef *init);
+void HAL_GPIO_WritePin(GPIO_TypeDef *GPIOx, uint16_t GPIO_Pin, uint16_t PinState);
+void HAL_GPIO_TogglePin(GPIO_TypeDef *GPIOx, uint16_t GPIO_Pin);
+GPIO_PinState HAL_GPIO_ReadPin(GPIO_TypeDef *GPIOx, uint16_t GPIO_Pin);
+void HAL_NVIC_EnableIRQ(IRQn_Type IRQn);
+void HAL_NVIC_SetPriority(IRQn_Type IRQn, uint32_t prio, uint32_t subprio);
+void HAL_I2C_Init(I2C_HandleTypeDef *hi2c);
+
+int  HAL_RCC_OscConfig(RCC_OscInitTypeDef *osc);
+int  HAL_RCC_ClockConfig(RCC_ClkInitTypeDef *clk, uint32_t FLatency);
+int  HAL_RCCEx_PeriphCLKConfig(RCC_PeriphCLKInitTypeDef *pclk);
+int  HAL_RTC_Init(RTC_HandleTypeDef *hrtc);
+
+void HAL_PWR_EnableBkUpAccess(void);
+void HAL_RTCEx_WakeUpTimerIRQHandler(RTC_HandleTypeDef *hrtc);
+void HAL_RTCEx_DeactivateWakeUpTimer(RTC_HandleTypeDef *hrtc);
+void HAL_RTCEx_SetWakeUpTimer_IT(RTC_HandleTypeDef *hrtc, uint32_t wakeup_counter, uint32_t clock);
+void HAL_RTC_GetTime(RTC_HandleTypeDef *hrtc, RTC_TimeTypeDef *sTime, uint32_t format);
+void HAL_RTC_WaitForSynchro(RTC_HandleTypeDef *hrtc);
+void HAL_RTC_SetTime(RTC_HandleTypeDef *hrtc, RTC_TimeTypeDef *sTime, uint32_t format);
+void HAL_RTC_GetDate(RTC_HandleTypeDef *hrtc, RTC_DateTypeDef *sDate, uint32_t format);
+void HAL_RTC_SetDate(RTC_HandleTypeDef *hrtc, RTC_DateTypeDef *sDate, uint32_t format);
+void HAL_RTCEx_SetSmoothCalib(RTC_HandleTypeDef *hrtc, uint32_t period, uint32_t pulse, uint32_t ppm);
+void HAL_SuspendTick(void);
+void HAL_ResumeTick(void);
+void vTaskStepTick(uint32_t ticks);
+
+void HAL_InitTick(uint32_t TickPriority);
+void HAL_TIM_Base_Start_IT(TIM_HandleTypeDef *htim);
+
+/* SPI mock */
+void HAL_SPI_Init(SPI_HandleTypeDef *hspi);
+HAL_StatusTypeDef HAL_SPI_Transmit(SPI_HandleTypeDef *hspi, uint8_t *pTxData, uint16_t Size, uint32_t Timeout);
+HAL_StatusTypeDef HAL_SPI_Receive(SPI_HandleTypeDef *hspi, uint8_t *pRxData, uint16_t Size, uint32_t Timeout);
+HAL_StatusTypeDef HAL_SPI_TransmitReceive(SPI_HandleTypeDef *hspi, uint8_t *pTxData, uint8_t *pRxData, uint16_t Size, uint32_t Timeout);
+
+HAL_StatusTypeDef HAL_TIM_PWM_Init(TIM_HandleTypeDef *htim);
+HAL_StatusTypeDef HAL_TIM_PWM_ConfigChannel(TIM_HandleTypeDef *htim, TIM_OC_InitTypeDef *sConfig, uint32_t Channel);
+HAL_StatusTypeDef HAL_TIM_PWM_Start(TIM_HandleTypeDef *htim, uint32_t Channel);
+HAL_StatusTypeDef HAL_TIM_PWM_Stop(TIM_HandleTypeDef *htim, uint32_t Channel);
+bool mock_HAL_TIM_PWM_Init_called(void);
+
+/* PWM mock helpers (channel 1..4) */
+void    mock_tim_reset(void);
+uint32_t mock_tim_get_compare(uint8_t channel);
+uint32_t mock_tim_get_arr(void);
+uint8_t  mock_tim_channel_started(uint8_t channel);
+uint32_t mock_tim_config_count(void);
+
+/* ========== ADC mock ========== */
+typedef struct {
+    uint32_t ClockPrescaler;
+    uint32_t Resolution;
+    uint32_t DataAlign;
+    uint32_t ScanConvMode;
+    uint32_t EOCSelection;
+    uint32_t LowPowerAutoWait;
+    uint32_t LowPowerAutoPowerOff;
+    uint32_t ContinuousConvMode;
+    uint32_t NbrOfConversion;
+    uint32_t DiscontinuousConvMode;
+    uint32_t ExternalTrigConv;
+    uint32_t ExternalTrigConvEdge;
+    uint32_t DMAContinuousRequests;
+    uint32_t Overrun;
+} ADC_InitTypeDef;
+
+typedef struct {
+    void *Instance;
+} ADC_HandleTypeDef;
+
+#define ADC1 ((void *)0)
+
+#define ADC_CLOCK_SYNC_PCLK_DIV2  0
+#define ADC_RESOLUTION_12B        0
+#define ADC_DATAALIGN_RIGHT       0
+#define ADC_SCAN_DISABLE          0
+#define ADC_EOC_SINGLE_CONV       0
+#define ADC_SOFTWARE_START        0
+#define ADC_EXTERNALTRIGCONVEDGE_NONE 0
+#define ADC_OVR_DATA_PRESERVED    0
+typedef struct {
+    uint32_t Channel;
+    uint32_t Rank;
+    uint32_t SamplingTime;
+} ADC_ChannelConfTypeDef;
+
+#define ADC_REGULAR_RANK_1        0
+#define ADC_SAMPLETIME_160CYCLES_5 0
+#define ADC_SAMPLETIME_39CYCLES_5 0
+
+#define ADC_CHANNEL_0             0
+#define ADC_CHANNEL_1             1
+#define ADC_CHANNEL_4             4
+
+HAL_StatusTypeDef HAL_ADC_Init(ADC_HandleTypeDef *hadc);
+HAL_StatusTypeDef HAL_ADC_ConfigChannel(ADC_HandleTypeDef *hadc, ADC_ChannelConfTypeDef *sConfig);
+HAL_StatusTypeDef HAL_ADC_Start(ADC_HandleTypeDef *hadc);
+void HAL_ADC_PollForConversion(ADC_HandleTypeDef *hadc, uint32_t Timeout);
+uint32_t HAL_ADC_GetValue(ADC_HandleTypeDef *hadc);
+void mock_adc_set_raw(uint32_t raw);
+bool mock_HAL_ADC_Init_called(void);
+
+/* ========== UART mock ========== */
+typedef struct {
+    uint32_t BaudRate;
+    uint32_t WordLength;
+    uint32_t StopBits;
+    uint32_t Parity;
+    uint32_t Mode;
+    uint32_t HwFlowCtl;
+    uint32_t OverSampling;
+} UART_InitTypeDef;
+
+typedef struct {
+    void              *Instance;
+    UART_InitTypeDef   Init;
+    uint16_t           RxXferCount;
+} UART_HandleTypeDef;
+
+/* 下面 UART 段里还有一组同名宏（多一个 HAL_BUSY）。这里全部用 `#ifndef`
+ * 兜住：同一个头文件把同一个常量定义两遍时，只有一个值生效，而**哪个生效
+ * 取决于先后顺序** —— 改一次段落顺序就会静默改掉 HAL_TIMEOUT 的值
+ * （两处原本就写着 2 和 3）。让它们显式地从属于上面那一份，顺序就不再
+ * 决定语义。 */
+#ifndef HAL_MAX_DELAY
+#define HAL_MAX_DELAY        0xFFFFFFFFUL
+#endif
+#ifndef HAL_OK
+#define HAL_OK               0x00
+#endif
+#ifndef HAL_ERROR
+#define HAL_ERROR            0x01
+#endif
+#ifndef HAL_BUSY
+#define HAL_BUSY             0x02
+#endif
+#ifndef HAL_TIMEOUT
+#define HAL_TIMEOUT          0x03
+#endif
+
+#define UART_WORDLENGTH_8B       0
+#define UART_STOPBITS_1          0
+#define UART_PARITY_NONE         0
+#define UART_MODE_TX_RX          0
+#define UART_HWCONTROL_NONE      0
+#define UART_OVERSAMPLING_16     0
+
+HAL_StatusTypeDef HAL_UART_Init(UART_HandleTypeDef *huart);
+HAL_StatusTypeDef HAL_UART_DeInit(UART_HandleTypeDef *huart);
+HAL_StatusTypeDef HAL_UART_Transmit(UART_HandleTypeDef *huart, uint8_t *pData, uint16_t Size, uint32_t Timeout);
+HAL_StatusTypeDef HAL_UART_Receive(UART_HandleTypeDef *huart, uint8_t *pData, uint16_t Size, uint32_t Timeout);
+void HAL_UART_Receive_IT(UART_HandleTypeDef *huart, uint8_t *pData, uint16_t Size);
+bool mock_HAL_UART_Init_called(void);
+bool mock_HAL_UART_Transmit_called(void);
+void mock_HAL_UART_Transmit_reset(void);
+bool mock_HAL_UART_Receive_called(void);
+void mock_HAL_UART_Receive_reset(void);
+
+/* UART TX data capture for test verification */
+void mock_HAL_UART_Transmit_get_tx_data(uint8_t **buf, uint16_t *len);
+#define MOCK_UART_TX_BUF_SIZE 4096
+
+/* GPIO WritePin tracking mock */
+void mock_HAL_GPIO_WritePin_set(uint32_t pin, uint32_t state);
+void mock_HAL_GPIO_WritePin_reset(void);
+uint32_t mock_HAL_GPIO_WritePin_get_last_pin(void);
+uint32_t mock_HAL_GPIO_WritePin_get_last_state(void);
+uint32_t mock_HAL_GPIO_WritePin_get_count(void);
+
+/* IWDG mock verification */
+bool mock_HAL_IWDG_Init_called(void);
+bool mock_HAL_IWDG_Refresh_called(void);
+/* Force HAL_IWDG_Init to fail, so the driver's fail-safe reset can be tested */
+void mock_HAL_IWDG_set_init_fail(bool fail);
+void mock_HAL_IWDG_reset(void);
+
+/* Task info mock helpers */
+extern void mock_task_set_tick_count(TickType_t ticks);
+
+/* Queue inject mock — allows tests to inject events that xQueueReceive returns */
+void mock_queue_inject(QueueHandle_t queue, const void *data, uint32_t size);
+void mock_queue_reset(void);
+/* Capture the last item sent via xQueueSend (for verification) */
+QueueHandle_t mock_xQueueSend_get_last_queue(void);
+void mock_xQueueSend_get_last_item(void *buf, uint32_t size);
+
+/* SystemReset mock helpers */
+bool mock_NVIC_SystemReset_called(void);
+void mock_NVIC_SystemReset_reset(void);
+
+/* CMSIS register mock reset */
+void mock_cmsis_reset(void);
+
+/* HAL_Delay stub */
+void HAL_Delay(uint32_t ms);
+
+/* I2C mem-add width constants */
+#define I2C_MEMADD_SIZE_8BIT        ((uint16_t)0x0001U)
+#define I2C_MEMADD_SIZE_16BIT       ((uint16_t)0x0002U)
+
+HAL_StatusTypeDef HAL_I2C_Mem_Read(I2C_HandleTypeDef *hi2c, uint16_t DevAddress,
+                                   uint16_t MemAddress, uint16_t MemAddSize,
+                                   uint8_t *pData, uint16_t Size, uint32_t Timeout);
+HAL_StatusTypeDef HAL_I2C_Mem_Write(I2C_HandleTypeDef *hi2c, uint16_t DevAddress,
+                                    uint16_t MemAddress, uint16_t MemAddSize,
+                                    uint8_t *pData, uint16_t Size, uint32_t Timeout);
+HAL_StatusTypeDef HAL_I2C_IsDeviceReady(I2C_HandleTypeDef *hi2c, uint16_t DevAddress,
+                                        uint32_t Trials, uint32_t Timeout);
+HAL_StatusTypeDef HAL_I2C_Master_Transmit(I2C_HandleTypeDef *hi2c, uint16_t DevAddress,
+                                          uint8_t *pData, uint16_t Size, uint32_t Timeout);
+HAL_StatusTypeDef HAL_I2C_Master_Receive(I2C_HandleTypeDef *hi2c, uint16_t DevAddress,
+                                         uint8_t *pData, uint16_t Size, uint32_t Timeout);
+
+/* ---- I2C mock helpers (multi-device register model) ---- */
+void   mock_i2c_reset(void);
+void   mock_i2c_add_device(uint8_t addr, const uint8_t *init, uint32_t len);
+void   mock_i2c_set_reg(uint8_t addr, uint8_t reg, uint8_t val);
+uint8_t mock_i2c_get_reg(uint8_t addr, uint8_t reg);
+uint32_t mock_i2c_read_count(void);
+uint32_t mock_i2c_write_count(void);
+uint8_t  mock_i2c_last_dev_addr(void);
+
+/* ---- SPI mock helpers (MPU6500-style register model) ---- */
+void   mock_spi_reset(void);
+void   mock_spi_set_reg(uint8_t reg, uint8_t val);
+uint8_t mock_spi_get_reg(uint8_t reg);
+void   mock_spi_load_image(const uint8_t *init, uint32_t len);
+uint32_t mock_spi_read_count(void);
+uint32_t mock_spi_write_count(void);
+
+/* ==========================================================================
+ * SPI NOR mock —— 真器件语义
+ * ==========================================================================
+ * 为什么必须有这一套（而不是复用上面的寄存器模型）
+ * --------------------------------------------------
+ * 寄存器模型把首字节当寄存器下标，没有地址译码、没有 WREN 锁存、没有 WIP、
+ * program 不是"只能把 1 写成 0"、也没有扇区擦除。用它测 SPI NOR 驱动，
+ * 任何"写进去再读回来"的断言都是**恒真**的 —— 这正是 A9 那一族缺陷
+ * （mock 让测试失效，见 test_bootloader_host_tests.py 的寄存器名护栏）。
+ *
+ * 这里建模的是器件的**真实行为**，包括那些最容易写错驱动的部分：
+ *   · 24 位地址译码；越界地址按真器件回绕（不报错，静默）
+ *   · PAGE_PROGRAM 只能 1→0；写过的位置再写只会更小
+ *   · PAGE_PROGRAM 在**页内**回绕（页大小由 mock_nor_set_geometry 设定）
+ *   · SECTOR/BLOCK/CHIP ERASE 把对应区域置 0xFF
+ *   · WREN 置 WEL 锁存；未 WREN 的 program/erase 被**忽略**（真器件如此）
+ *   · READ_STATUS 返回 WIP|WEL；忙时递减忙计数
+ *   · RDID 返回绑定的 JEDEC ID
+ *   · 片选边沿界定一次事务（CS 是普通 GPIO，mock 只能靠 HAL_GPIO_WritePin
+ *     的调用来观察，所以要 mock_nor_bind_cs 告诉它哪根脚是 CS）
+ *
+ * 时间推进：每读一次状态寄存器推进 mock 时基一个轮询间隔。于是驱动的
+ * "轮询 WIP + 用 HAL_GetTick 判超时"这条路径在主机上会被真正走到 ——
+ * 而不是因为时基不动而必然超时。
+ * ------------------------------------------------------------------------ */
+
+/* mock 里 NOR 的容量上限（覆盖 W25Q32 4 MB 与 P25Q64H 8 MB）。
+ * 生成工程侧测试模板会断言 SPI_FLASH_TOTAL_SIZE <= MOCK_NOR_MAX_SIZE。 */
+#define MOCK_NOR_MAX_SIZE        (8UL * 1024UL * 1024UL)
+#define MOCK_NOR_DEFAULT_BUSY    3U      /* 每次 program/erase 默认忙几个轮询 */
+#define MOCK_NOR_STUCK_BUSY      0xFFFFFFFFUL  /* 注入"永远不落"的器件 */
+
+/* --------------------------------------------------------------------------
+ * NOR 命令码与状态位
+ * --------------------------------------------------------------------------
+ * ⚠️ 这几个数字必须与 models/SPI_Flash_*.yaml 的 commands / status_bits 段
+ * 逐字一致。mock 读不到模型文件，只能重复一遍 —— 所以护栏是**解析比对**：
+ * generator/tests/test_bootloader_host_tests.py 的同族检查会把这些宏与
+ * 每个 flash 模型比一遍。凭印象改这里能让全部 NOR 测试变成假绿。
+ * ------------------------------------------------------------------------ */
+#define MOCK_NOR_CMD_READ_ID            0x9FU
+#define MOCK_NOR_CMD_READ_DATA          0x03U
+#define MOCK_NOR_CMD_FAST_READ          0x0BU
+#define MOCK_NOR_CMD_WRITE_ENABLE       0x06U
+#define MOCK_NOR_CMD_WRITE_DISABLE      0x04U
+#define MOCK_NOR_CMD_READ_STATUS        0x05U
+#define MOCK_NOR_CMD_PAGE_PROGRAM       0x02U
+#define MOCK_NOR_CMD_SECTOR_ERASE       0x20U
+#define MOCK_NOR_CMD_BLOCK_ERASE_32K    0x52U
+#define MOCK_NOR_CMD_BLOCK_ERASE_64K    0xD8U
+#define MOCK_NOR_CMD_CHIP_ERASE         0xC7U
+
+#define MOCK_NOR_SR_WIP                 0x01U
+#define MOCK_NOR_SR_WEL                 0x02U
+
+#define MOCK_NOR_BLOCK_32K              32768UL
+#define MOCK_NOR_BLOCK_64K              65536UL
+
+/* 每轮询一次状态寄存器，器件与 mock 时基各前进这么多。驱动侧的
+ * SPI_FLASH_POLL_INTERVAL_MS 必须等于它（生成工程侧有断言）。 */
+#define MOCK_NOR_POLL_INTERVAL_MS       1U
+
+void     mock_nor_reset(void);
+/* 设定几何：页大小、扇区大小、容量（与器件模型一致）。 */
+void     mock_nor_set_geometry(uint32_t page_size, uint32_t sector_size,
+                               uint32_t total_size);
+/* 绑定 JEDEC ID（p25q64h = 85 60 17）。未绑定时 RDID 返回 FF FF FF。 */
+void     mock_nor_set_jedec_id(const uint8_t id[3]);
+/* 告诉 mock 哪根 GPIO 脚是片选（active low）—— 它据此看出事务边界。 */
+void     mock_nor_bind_cs(uint16_t cs_pin);
+/* 忙计数：一次 program/erase 之后要几个轮询才落。默认 MOCK_NOR_DEFAULT_BUSY，
+ * 传 MOCK_NOR_STUCK_BUSY 可注入"器件永久忙"以验证超时路径。 */
+void     mock_nor_set_busy_polls(uint32_t polls);
+uint32_t mock_nor_busy_polls(void);
+
+/* 直接读写 NOR 阵列（用于布置初值 / 检查落盘结果） */
+uint8_t  mock_nor_peek(uint32_t addr);
+void     mock_nor_poke(uint32_t addr, uint8_t val);
+/* 用某个字节填满一段（通常用 0xFF 造"已擦除"） */
+void     mock_nor_fill(uint32_t addr, uint32_t len, uint8_t val);
+/* 统计：实际发生的 program / erase 次数（用来断言"跨页写被切成了 N 次"） */
+uint32_t mock_nor_program_count(void);
+uint32_t mock_nor_erase_count(void);
+/* 越界（超出 total_size）的访问次数 —— 真器件会静默回绕，但驱动不该越界 */
+uint32_t mock_nor_out_of_range_count(void);
+
+#endif /* MOCK_HAL_H */

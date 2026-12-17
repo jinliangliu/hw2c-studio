@@ -1,0 +1,19 @@
+#ifndef __DRV_{{ peripheral.name | upper }}_H
+#define __DRV_{{ peripheral.name | upper }}_H
+
+#ifdef TEST
+#include "mock_hal.h"
+#else
+#include "stm32g0xx_hal.h"
+#include <stdbool.h>
+#endif
+
+#ifndef TEST
+/**
+ * @brief   HAL UART Rx complete callback (weak, user overrideable)
+ * @note    Called from USARTx_IRQHandler via HAL_UART_IRQHandler
+ */
+void HAL_UART_RxCpltCallback(UART_HandleTypeDef *huart);
+#endif
+
+#endif

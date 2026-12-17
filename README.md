@@ -26,7 +26,7 @@ flowchart LR
         H["/api/health<br>引擎状态"]
     end
 
-    subgraph ENG["hw2c 引擎（依附）"]
+    subgraph ENG["hw2c 引擎（源码内联在 hw2c/）"]
         PAR["parser<br>网表 → 六层 YAML"]
         GEN["generator<br>YAML → 固件工程"]
     end
@@ -35,7 +35,9 @@ flowchart LR
     GEN -.->|"固件 ZIP"| UI
 ```
 
-> HW2C Studio 依附 hw2c 开源项目，无法单独运行。启动时自动检测引擎与工具链，缺失时顶栏徽标变红并给出安装引导。
+> **hw2c 引擎源码已内联在本仓库 `hw2c/` 目录**（普通文件快照，不使用 git submodule，也不在此仓库内单独管理 hw2c 历史）。克隆 hw2c-studio 即同时获得引擎，无需另行克隆；启动时自动检测引擎与工具链，缺失时顶栏徽标变红并给出引导。
+>
+> 同步上游 hw2c 更新：`python scripts/sync_hw2c.py`（默认读取同级 `../hw2c`，`--src` 可指定路径），脚本只拷贝运行所需源码与资源（`parser/`、`generator/`、`models/`、`templates/`、`static/`、`tools/`、`tests/`、`examples/`、`docs/` 及元数据），跳过 `output/`、`build/`、缓存与上游 `.git`。引擎查找顺序：`HW2C_ROOT` 环境变量 → 仓库内 `hw2c/` → 同级 `../hw2c`。
 
 ## 核心能力
 
@@ -71,7 +73,7 @@ timeline
 
 ## 快速开始
 
-前置：Python 3.10+、Node.js 18+、hw2c 仓库与同级目录布局（或用 `HW2C_ROOT` 指定路径）。
+前置：Python 3.10+、Node.js 18+（hw2c 引擎已内联在仓库 `hw2c/`，克隆即用；可用 `HW2C_ROOT` 显式覆盖）。
 
 ```bash
 # 后端（开发）
@@ -96,7 +98,7 @@ scripts/deploy_backend.sh run        # 前台运行（供 systemd / docker 使�
 ```
 
 - `--port` / `--host` / `--workers`（默认 1：调试会话与 LLM 配置在进程内存，多 worker 会丢状态）；`--reinstall` 强制装依赖
-- 启动前校验 hw2c 引擎目录（`HW2C_ROOT` → 同级 `../hw2c` → `backend/hw2c`），缺失时给出获取方式并退出；`ALLOW_MISSING_ENGINE=1` 可强行启动
+- 启动前校验 hw2c 引擎目录（`HW2C_ROOT` → 仓库内 `hw2c/` → 同级 `../hw2c`），缺失时给出获取/同步方式并退出；`ALLOW_MISSING_ENGINE=1` 可强行启动
 - 运行期文件：`backend/.run/backend.pid`、`backend/.run/backend.log`（已 gitignore）
 - 烧录 / 在线调试仍需 `HW2C_ENABLE_FLASH=1` 显式开启
 

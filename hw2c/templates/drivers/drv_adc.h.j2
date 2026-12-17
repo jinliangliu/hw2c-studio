@@ -1,0 +1,13 @@
+#ifndef __DRV_{{ peripheral.name | upper }}_H
+#define __DRV_{{ peripheral.name | upper }}_H
+
+#ifdef TEST
+#include "mock_hal.h"
+#else
+#include "stm32g0xx_hal.h"
+#endif
+
+void ADC_Init(void);
+uint32_t ADC_ReadChannel(uint32_t channel);
+
+#endif

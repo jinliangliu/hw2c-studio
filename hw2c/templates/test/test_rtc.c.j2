@@ -1,0 +1,46 @@
+#include "unity.h"
+#include "mock_hal.h"
+#include <string.h>
+
+/* Provide event_queue symbol used by drv_rtc.c callbacks */
+QueueHandle_t event_queue = NULL;
+
+/* drv_rtc.c takes the fail-safe path when the RTC cannot be brought up; the
+ * real primitive lives in hw2c_fault.c and pulls in the actuator drivers, so
+ * the host stand-in provides the symbol (P1-3). */
+#include "fault_trap_stub.c"
+
+/* Include the RTC driver source directly */
+#include "../src/drivers/drv_rtc.c"
+
+void setUp(void) {
+    mock_HAL_RTC_Init_reset();
+    host_fault_trap_reset();
+}
+
+void tearDown(void) {}
+
+void test_RTC_Init_should_call_HAL_RTC_Init(void) {
+    RTC_Init();
+    TEST_ASSERT_TRUE(mock_HAL_RTC_Init_called());
+}
+
+void test_RTC_TimerCreate_should_return_non_null(void) {
+    rtc_timer_handle_t t = RTC_TimerCreate(1000, RTC_TIMER_MODE_ONE_SHOT, NULL, NULL);
+    TEST_ASSERT_NOT_NULL(t);
+    RTC_TimerDelete(t);
+}
+
+void test_RTC_TimerStart_should_not_crash(void) {
+    rtc_timer_handle_t t = RTC_TimerCreate(500, RTC_TIMER_MODE_PERIODIC_SEC, NULL, NULL);
+    RTC_TimerStart(t);
+    RTC_TimerDelete(t);
+}
+
+int main(void) {
+    UNITY_BEGIN();
+    RUN_TEST(test_RTC_Init_should_call_HAL_RTC_Init);
+    RUN_TEST(test_RTC_TimerCreate_should_return_non_null);
+    RUN_TEST(test_RTC_TimerStart_should_not_crash);
+    return UNITY_END();
+}

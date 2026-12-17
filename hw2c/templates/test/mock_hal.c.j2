@@ -1,0 +1,1663 @@
+#include "mock_hal.h"
+#include <string.h>
+#include <stdlib.h>
+
+/* 这里**刻意不** include "unity.h"。
+ *
+ * mock_hal 是"主机的 HAL 替身"，它对测试框架一无所知也不该知道：一旦它
+ * 依赖 unity.h，任何不用 Unity 的主机测试台（例如 FOTA 的 L5 协议测试台）
+ * 都得为了编它而额外准备一条包含路径 —— 而那个头文件根本没被用到。
+ * 一个"只在某一种测试框架下可用"的替身，等于把替身绑死在框架上。 */
+
+/* ========== CMSIS register mocks (static storage) ========== */
+static volatile CRC_TypeDef  mock_crc_regs;
+static volatile PWR_TypeDef  mock_pwr_regs;
+static volatile RCC_TypeDef  mock_rcc_regs;
+static volatile TAMP_TypeDef mock_tamp_regs;
+static volatile SCB_TypeDef  mock_scb_regs;
+static volatile NVIC_TypeDef mock_nvic_regs;
+static volatile SysTick_TypeDef mock_systick_regs;
+static volatile IWDG_TypeDef mock_iwdg_regs;
+
+volatile CRC_TypeDef  *CRC  = &mock_crc_regs;
+volatile PWR_TypeDef  *PWR  = &mock_pwr_regs;
+volatile RCC_TypeDef  *RCC  = &mock_rcc_regs;
+volatile TAMP_TypeDef *TAMP = &mock_tamp_regs;
+volatile SCB_TypeDef  *SCB  = &mock_scb_regs;
+volatile NVIC_TypeDef *NVIC = &mock_nvic_regs;
+volatile SysTick_TypeDef *SysTick = &mock_systick_regs;
+volatile IWDG_TypeDef *IWDG = &mock_iwdg_regs;
+
+void mock_cmsis_reset(void)
+{
+    memset((void *)&mock_crc_regs, 0, sizeof(mock_crc_regs));
+    memset((void *)&mock_pwr_regs, 0, sizeof(mock_pwr_regs));
+    memset((void *)&mock_rcc_regs, 0, sizeof(mock_rcc_regs));
+    memset((void *)&mock_tamp_regs, 0, sizeof(mock_tamp_regs));
+    memset((void *)&mock_scb_regs, 0, sizeof(mock_scb_regs));
+    memset((void *)&mock_nvic_regs, 0, sizeof(mock_nvic_regs));
+    memset((void *)&mock_systick_regs, 0, sizeof(mock_systick_regs));
+    memset((void *)&mock_iwdg_regs, 0, sizeof(mock_iwdg_regs));
+
+    /* 外设复位值 —— 必须与硅片一致，否则生成代码不写这些寄存器时
+     * （CRC 的生成代码正是如此）主机算出的结果与真机必然不同。 */
+    mock_crc_regs.INIT = MOCK_CRC_INIT_RESET_VALUE;   /* 0xFFFFFFFF */
+    mock_crc_regs.POL  = MOCK_CRC_POL_RESET_VALUE;    /* 0x04C11DB7 */
+    mock_crc_reset();
+}
+
+/* ========== CRC behavioural model ==========
+ *
+ * 语义与真实 STM32G0 CRC 外设一致（在 STM32G0B1RET6 上对四种 REV_IN 逐一
+ * 实测核对过）。**这不是寄存器模型**：它真的会算 CRC。
+ * 说明与理由见 mock_hal.h 中 CRC 段的注释。
+ *
+ * 已知的建模限制（诚实记录，不假装）：硬件在 `CRC->CR` 的 RESET 位被写 1 时
+ * 立即把内部状态复位到 INIT 并自清该位；而 `CRC->CR |= RESET; CRC->CR &= ~RESET;`
+ * 对普通 storage 的净效果是"什么都没发生"，mock 拦不到那次写。
+ * 因此这里改成**惰性**语义：距上一次 mock 复位后第一次 feed 时从 INIT 起步 ——
+ * 对"用之前先复位"的正常代码等价。若被测代码漏了复位，主机测不出来：
+ * 这一条要靠上板（`mock_crc_get_raw()` 可用于人工核对）。
+ */
+static uint32_t mock_crc_state;
+
+static uint32_t mock_crc_bitrev(uint32_t v, uint32_t n)
+{
+    uint32_t r = 0;
+    for (uint32_t i = 0; i < n; i++) {
+        r = (r << 1) | (v & 1U);
+        v >>= 1;
+    }
+    return r;
+}
+
+static uint32_t mock_crc_rev_in(uint32_t w)
+{
+    uint32_t rev_in = (mock_crc_regs.CR >> 5) & 0x3U;
+
+    switch (rev_in) {
+    case 0x1U:      /* 按字节位反转 */
+        return (mock_crc_bitrev((w >>  0) & 0xFFU, 8) <<  0) |
+               (mock_crc_bitrev((w >>  8) & 0xFFU, 8) <<  8) |
+               (mock_crc_bitrev((w >> 16) & 0xFFU, 8) << 16) |
+               (mock_crc_bitrev((w >> 24) & 0xFFU, 8) << 24);
+    case 0x2U:      /* 按半字位反转 */
+        return (mock_crc_bitrev((w >> 16) & 0xFFFFU, 16) << 16) |
+               (mock_crc_bitrev((w >>  0) & 0xFFFFU, 16) <<  0);
+    case 0x3U:      /* 整字位反转 */
+        return mock_crc_bitrev(w, 32U);
+    default:        /* 0b00：不变形 */
+        return w;
+    }
+}
+
+void mock_crc_reset(void)
+{
+    mock_crc_state = mock_crc_regs.INIT;
+}
+
+uint32_t mock_crc_feed(uint32_t word)
+{
+    uint32_t poly = mock_crc_regs.POL;
+
+    if (poly == 0U) {
+        poly = MOCK_CRC_POL_RESET_VALUE;
+    }
+
+    mock_crc_state ^= mock_crc_rev_in(word);
+    for (uint32_t i = 0; i < 32U; i++) {
+        if (mock_crc_state & 0x80000000U) {
+            mock_crc_state = (mock_crc_state << 1) ^ poly;
+        } else {
+            mock_crc_state <<= 1;
+        }
+    }
+    return mock_crc_read();
+}
+
+uint32_t mock_crc_read(void)
+{
+    return (mock_crc_regs.CR & CRC_CR_REV_OUT)
+         ? mock_crc_bitrev(mock_crc_state, 32U)
+         : mock_crc_state;
+}
+
+uint32_t mock_crc_get_raw(void)
+{
+    return mock_crc_state;
+}
+
+uint32_t mock_crc_calc(const uint8_t *data, uint32_t len)
+{
+    mock_crc_state = mock_crc_regs.INIT;
+    for (uint32_t i = 0; i + 4U <= len; i += 4U) {
+        uint32_t w = (uint32_t)data[i]
+                   | ((uint32_t)data[i + 1U] << 8)
+                   | ((uint32_t)data[i + 2U] << 16)
+                   | ((uint32_t)data[i + 3U] << 24);
+        (void)mock_crc_feed(w);
+    }
+    /* 外设不做终值异或，软件侧补 —— 与 boot_crc.c 的算法契约一致 */
+    return mock_crc_read() ^ 0xFFFFFFFFU;
+}
+
+/* External variables */
+TaskHandle_t led_task_handle = NULL;
+
+/* ========== GPIO mock (history based) ========== */
+static GPIO_InitTypeDef gpio_history[MAX_GPIO_PINS];
+static uint32_t gpio_call_count = 0;
+
+void mock_HAL_GPIO_Init_reset(void) {
+    gpio_call_count = 0;
+    memset(gpio_history, 0, sizeof(gpio_history));
+}
+
+bool mock_HAL_GPIO_Init_called(void) {
+    return gpio_call_count > 0;
+}
+
+uint32_t mock_HAL_GPIO_Init_get_count(void) {
+    return gpio_call_count;
+}
+
+uint32_t mock_HAL_GPIO_Init_get_pin(uint32_t index) {
+    return index < gpio_call_count ? gpio_history[index].Pin : 0;
+}
+
+uint32_t mock_HAL_GPIO_Init_get_mode(uint32_t index) {
+    return index < gpio_call_count ? gpio_history[index].Mode : 0;
+}
+
+static void record_gpio_init(GPIO_TypeDef *GPIOx, GPIO_InitTypeDef *init) {
+    (void)GPIOx;
+    if (gpio_call_count < MAX_GPIO_PINS) {
+        memcpy(&gpio_history[gpio_call_count], init, sizeof(GPIO_InitTypeDef));
+        gpio_call_count++;
+    }
+}
+
+void HAL_GPIO_Init(GPIO_TypeDef *GPIOx, GPIO_InitTypeDef *init) {
+    record_gpio_init(GPIOx, init);
+}
+
+static uint32_t gpio_write_last_pin = 0;
+static uint32_t gpio_write_last_state = 0;
+static uint32_t gpio_write_call_count = 0;
+
+void mock_HAL_GPIO_WritePin_set(uint32_t pin, uint32_t state) {
+    gpio_write_last_pin = pin;
+    gpio_write_last_state = state;
+    gpio_write_call_count++;
+}
+
+void mock_HAL_GPIO_WritePin_reset(void) {
+    gpio_write_last_pin = 0;
+    gpio_write_last_state = 0;
+    gpio_write_call_count = 0;
+}
+
+uint32_t mock_HAL_GPIO_WritePin_get_last_pin(void) {
+    return gpio_write_last_pin;
+}
+
+uint32_t mock_HAL_GPIO_WritePin_get_last_state(void) {
+    return gpio_write_last_state;
+}
+
+uint32_t mock_HAL_GPIO_WritePin_get_count(void) {
+    return gpio_write_call_count;
+}
+
+/* SPI NOR 模型定义在后面；片选边沿是**普通 GPIO 写**，而 GPIO 桩在最前面，
+ * 所以这里前向声明一下，让 GPIO 写能把边沿转给 NOR 模型。 */
+static void nor_cs_edge(uint16_t pin, bool selected);
+
+void HAL_GPIO_WritePin(GPIO_TypeDef *GPIOx, uint16_t GPIO_Pin, uint16_t PinState) {
+    (void)GPIOx;
+    gpio_write_last_pin = GPIO_Pin;
+    gpio_write_last_state = PinState;
+    gpio_write_call_count++;
+
+    /* SPI NOR 的片选是普通 GPIO，器件无法从 SPI 帧里看出事务边界 ——
+     * 只有片选边沿能界定。所以把每次 GPIO 写转给 NOR 模型，由它自己
+     * 判断是不是它绑定的那根脚（mock_nor_bind_cs）。 */
+    nor_cs_edge(GPIO_Pin, PinState == GPIO_PIN_RESET);
+}
+
+void HAL_GPIO_TogglePin(GPIO_TypeDef *GPIOx, uint16_t GPIO_Pin) {
+    (void)GPIOx; (void)GPIO_Pin;
+}
+
+GPIO_PinState HAL_GPIO_ReadPin(GPIO_TypeDef *GPIOx, uint16_t GPIO_Pin) {
+    (void)GPIOx;
+    /* Return 0 for unconnected pins, 1 for PC13 (BUTTON internal pull-up) */
+    return (GPIO_Pin == GPIO_PIN_13) ? GPIO_PIN_SET : GPIO_PIN_RESET;
+}
+
+/* ========== NVIC mock ========== */
+static IRQn_Type last_irq = -1;
+static bool nvic_called = false;
+
+void mock_HAL_NVIC_EnableIRQ_reset(void) {
+    last_irq = -1;
+    nvic_called = false;
+}
+
+bool mock_HAL_NVIC_EnableIRQ_called_with(IRQn_Type IRQn) {
+    return nvic_called && (last_irq == IRQn);
+}
+
+static void record_nvic(IRQn_Type IRQn) {
+    last_irq = IRQn;
+    nvic_called = true;
+}
+
+void HAL_NVIC_EnableIRQ(IRQn_Type IRQn) {
+    record_nvic(IRQn);
+}
+
+void HAL_NVIC_SetPriority(IRQn_Type IRQn, uint32_t prio, uint32_t subprio) {
+    (void)IRQn; (void)prio; (void)subprio;
+}
+
+/* ========== RCC stubs ========== */
+int HAL_RCC_OscConfig(RCC_OscInitTypeDef *osc) {
+    (void)osc;
+    return HAL_OK;
+}
+
+int HAL_RCC_ClockConfig(RCC_ClkInitTypeDef *clk, uint32_t FLatency) {
+    (void)clk; (void)FLatency;
+    return HAL_OK;
+}
+
+int HAL_RCCEx_PeriphCLKConfig(RCC_PeriphCLKInitTypeDef *pclk) {
+    (void)pclk;
+    return HAL_OK;
+}
+
+/* ========== RTC hardware init mock ========== */
+static bool rtc_init_called = false;
+
+void mock_HAL_RTC_Init_reset(void) {
+    rtc_init_called = false;
+}
+
+bool mock_HAL_RTC_Init_called(void) {
+    return rtc_init_called;
+}
+
+int HAL_RTC_Init(RTC_HandleTypeDef *hrtc) {
+    rtc_init_called = true;
+    (void)hrtc;
+    return HAL_OK;
+}
+
+void HAL_RTCEx_WakeUpTimerIRQHandler(RTC_HandleTypeDef *hrtc) { (void)hrtc; }
+void HAL_RTCEx_DeactivateWakeUpTimer(RTC_HandleTypeDef *hrtc) { (void)hrtc; }
+void HAL_RTCEx_SetWakeUpTimer_IT(RTC_HandleTypeDef *hrtc, uint32_t wakeup_counter, uint32_t clock) {
+    (void)hrtc; (void)wakeup_counter; (void)clock;
+}
+void HAL_RTC_GetTime(RTC_HandleTypeDef *hrtc, RTC_TimeTypeDef *sTime, uint32_t format) {
+    (void)hrtc; (void)format;
+    if (sTime) memset(sTime, 0, sizeof(*sTime));
+}
+void HAL_RTC_WaitForSynchro(RTC_HandleTypeDef *hrtc) {
+    (void)hrtc;
+}
+void HAL_RTC_SetTime(RTC_HandleTypeDef *hrtc, RTC_TimeTypeDef *sTime, uint32_t format) {
+    (void)hrtc; (void)sTime; (void)format;
+}
+void HAL_RTC_GetDate(RTC_HandleTypeDef *hrtc, RTC_DateTypeDef *sDate, uint32_t format) {
+    (void)hrtc; (void)format;
+    if (sDate) memset(sDate, 0, sizeof(*sDate));
+}
+void HAL_RTC_SetDate(RTC_HandleTypeDef *hrtc, RTC_DateTypeDef *sDate, uint32_t format) {
+    (void)hrtc; (void)sDate; (void)format;
+}
+void HAL_RTCEx_SetSmoothCalib(RTC_HandleTypeDef *hrtc, uint32_t period, uint32_t pulse, uint32_t ppm) {
+    (void)hrtc; (void)period; (void)pulse; (void)ppm;
+}
+void HAL_PWR_EnableBkUpAccess(void) {}
+void HAL_SuspendTick(void) {}
+void HAL_ResumeTick(void) {}
+void vTaskStepTick(uint32_t ticks) { (void)ticks; }
+
+/* ========== I2C mock ========== */
+static bool i2c_init_called = false;
+
+void mock_HAL_I2C_Init_reset(void) { i2c_init_called = false; }
+bool mock_HAL_I2C_Init_called(void) { return i2c_init_called; }
+void HAL_I2C_Init(I2C_HandleTypeDef *hi2c) {
+    i2c_init_called = true;
+    (void)hi2c;
+}
+
+/* ========== SPI mock: register model (single device) ==========
+ * Emulates the MPU6500-style register protocol: the first byte is the
+ * register address with R/W in bit 7; the following bytes are data.
+ * Test code uses mock_spi_set/get_reg() and mock_spi_load_image(). */
+#define MOCK_SPI_MEM_SIZE 128
+
+/* 总线上挂的是哪一种器件：寄存器模型（MPU6500 等）还是 SPI NOR。
+ * 两套模型共用同一组 HAL_SPI_* 桩，靠这个选择器分流。 */
+#define MOCK_SPI_KIND_REGISTER  0
+#define MOCK_SPI_KIND_NOR       1
+static int g_spi_kind = MOCK_SPI_KIND_REGISTER;
+
+static uint8_t  g_spi_mem[MOCK_SPI_MEM_SIZE];
+static uint32_t g_spi_read_calls  = 0;
+static uint32_t g_spi_write_calls = 0;
+static bool     g_spi_present     = false;
+
+void mock_spi_reset(void)
+{
+    memset(g_spi_mem, 0, sizeof(g_spi_mem));
+    g_spi_read_calls  = 0;
+    g_spi_write_calls = 0;
+    g_spi_present     = false;
+    g_spi_kind        = MOCK_SPI_KIND_REGISTER;
+}
+
+void mock_spi_set_reg(uint8_t reg, uint8_t val)
+{
+    /* 用寄存器接口即表示"总线上挂的是寄存器型器件"（MPU6500 等） */
+    g_spi_kind    = MOCK_SPI_KIND_REGISTER;
+    g_spi_present = true;
+    if (reg < MOCK_SPI_MEM_SIZE) {
+        g_spi_mem[reg] = val;
+    }
+}
+
+uint8_t mock_spi_get_reg(uint8_t reg)
+{
+    return (reg < MOCK_SPI_MEM_SIZE) ? g_spi_mem[reg] : 0;
+}
+
+void mock_spi_load_image(const uint8_t *init, uint32_t len)
+{
+    g_spi_present = true;
+    if (init != NULL) {
+        if (len > MOCK_SPI_MEM_SIZE) {
+            len = MOCK_SPI_MEM_SIZE;
+        }
+        memcpy(g_spi_mem, init, len);
+    }
+}
+
+uint32_t mock_spi_read_count(void)  { return g_spi_read_calls; }
+uint32_t mock_spi_write_count(void) { return g_spi_write_calls; }
+
+/* ==========================================================================
+ * SPI NOR mock —— 真器件语义
+ * ==========================================================================
+ * 上面那套是"寄存器模型"（首字节当寄存器下标）。它无法验证任何 NOR 协议
+ * 行为：没有地址译码、没有 WREN 锁存、没有 WIP、program 不是"只能 1→0"、
+ * 没有扇区擦除。用它测 SPI NOR 驱动，凡"写进去再读回来"的断言都**恒真**。
+ *
+ * 这里改为对器件真实行为建模，包括最容易写错驱动的几处：
+ *   · 24 位地址译码；越界**静默回绕**（真器件如此），但计数以便测试断言
+ *     驱动自己从不越界
+ *   · PAGE_PROGRAM 只能 1→0（写过的位置再写只会更小）
+ *   · PAGE_PROGRAM 在**页内**回绕 —— 这就是驱动必须按页切分的原因
+ *   · 未 WREN 的 program/erase **被忽略**（真器件行为，不是报错）
+ *   · ERASE 把对应区域置 0xFF；WEL 在 program/erase 执行后自动清除
+ *   · READ_STATUS 返回 WIP|WEL；忙时递减忙计数
+ *   · RDID 返回绑定的 JEDEC ID
+ *   · 片选边沿界定一次事务 —— CS 是普通 GPIO，mock 只能从 HAL_GPIO_WritePin
+ *     的调用观察，所以用 mock_nor_bind_cs() 告诉它哪根脚是 CS
+ *
+ * 时间推进：每读一次状态寄存器推进 mock 时基一个轮询间隔。这样驱动的
+ * "轮询 WIP + 用 HAL_GetTick 判超时"这条路径在主机上会被真正走到 ——
+ * 否则时基不动，轮询必然超时，超时分支反而永远测不到"正常落下去"。
+ * ------------------------------------------------------------------------ */
+
+/* 哪个器件挂在总线上 —— 选择器定义在本节开头（寄存器模型之前），
+ * 因为 mock_spi_set_reg()/mock_spi_reset() 也要写它。 */
+
+static uint8_t  g_nor[MOCK_NOR_MAX_SIZE];
+static uint32_t g_nor_page_size   = 256U;
+static uint32_t g_nor_sector_size = 4096U;
+static uint32_t g_nor_total_size  = MOCK_NOR_MAX_SIZE;
+static uint8_t  g_nor_jedec[3]    = {0xFFU, 0xFFU, 0xFFU};
+static bool     g_nor_present     = false;
+
+static uint16_t g_nor_cs_pin      = 0U;     /* 0 = 未绑定 */
+static bool     g_nor_cs_active   = false;
+
+static uint32_t g_nor_busy_polls  = MOCK_NOR_DEFAULT_BUSY;
+static uint32_t g_nor_busy_left   = 0U;
+static bool     g_nor_wel         = false;
+
+static bool     g_nor_have_cmd    = false;
+static uint8_t  g_nor_cmd         = 0U;
+static uint32_t g_nor_addr        = 0U;
+static uint8_t  g_nor_addr_got    = 0U;
+static uint8_t  g_nor_dummy_left  = 0U;
+static uint8_t  g_nor_id_left     = 0U;
+static uint32_t g_nor_cursor      = 0U;
+static bool     g_nor_prog_active = false;
+
+static uint32_t g_nor_program_count = 0U;
+static uint32_t g_nor_erase_count   = 0U;
+static uint32_t g_nor_oor_count     = 0U;
+
+void mock_nor_reset(void)
+{
+    g_spi_kind        = MOCK_SPI_KIND_NOR;
+    memset(g_nor, 0xFF, sizeof(g_nor));
+    g_nor_page_size   = 256U;
+    g_nor_sector_size = 4096U;
+    g_nor_total_size  = MOCK_NOR_MAX_SIZE;
+    memset(g_nor_jedec, 0xFF, sizeof(g_nor_jedec));
+    g_nor_present     = true;
+    g_nor_cs_pin      = 0U;
+    g_nor_cs_active   = false;
+    g_nor_busy_polls  = MOCK_NOR_DEFAULT_BUSY;
+    g_nor_busy_left   = 0U;
+    g_nor_wel         = false;
+    g_nor_have_cmd    = false;
+    g_nor_prog_active = false;
+    g_nor_program_count = 0U;
+    g_nor_erase_count   = 0U;
+    g_nor_oor_count     = 0U;
+}
+
+void mock_nor_set_geometry(uint32_t page_size, uint32_t sector_size,
+                           uint32_t total_size)
+{
+    g_spi_kind = MOCK_SPI_KIND_NOR;
+    if (page_size > 0U)   { g_nor_page_size   = page_size; }
+    if (sector_size > 0U) { g_nor_sector_size = sector_size; }
+    if (total_size > 0U && total_size <= MOCK_NOR_MAX_SIZE) {
+        g_nor_total_size = total_size;
+    }
+    /* 越界回绕依赖 total_size 是扇区大小的整数倍 */
+    g_nor_present = true;
+}
+
+void mock_nor_set_jedec_id(const uint8_t id[3])
+{
+    g_spi_kind = MOCK_SPI_KIND_NOR;
+    if (id != NULL) {
+        memcpy(g_nor_jedec, id, 3U);
+    }
+    g_nor_present = true;
+}
+
+void mock_nor_bind_cs(uint16_t cs_pin)
+{
+    g_nor_cs_pin = cs_pin;
+}
+
+void mock_nor_set_busy_polls(uint32_t polls)
+{
+    g_nor_busy_polls = polls;
+}
+
+uint32_t mock_nor_busy_polls(void) { return g_nor_busy_polls; }
+uint32_t mock_nor_program_count(void) { return g_nor_program_count; }
+uint32_t mock_nor_erase_count(void)   { return g_nor_erase_count; }
+uint32_t mock_nor_out_of_range_count(void) { return g_nor_oor_count; }
+
+uint8_t mock_nor_peek(uint32_t addr)
+{
+    return g_nor[addr % g_nor_total_size];
+}
+
+void mock_nor_poke(uint32_t addr, uint8_t val)
+{
+    g_nor[addr % g_nor_total_size] = val;
+}
+
+void mock_nor_fill(uint32_t addr, uint32_t len, uint8_t val)
+{
+    uint32_t i;
+    for (i = 0U; i < len; i++) {
+        g_nor[(addr + i) % g_nor_total_size] = val;
+    }
+}
+
+/* 越界访问在真器件上是静默回绕（不是报错），所以这里也回绕，但计数 ——
+ * 驱动**自己**不该越界，测试用 mock_nor_out_of_range_count() 断言这一点。 */
+static uint32_t nor_wrap_counting(uint32_t addr)
+{
+    if (addr >= g_nor_total_size) {
+        g_nor_oor_count++;
+        return addr % g_nor_total_size;
+    }
+    return addr;
+}
+
+/* 内部游标推进用这个：读到最后 1 字节之后游标会走到 total_size，那属于
+ * 正常推进而不是"驱动越界"，不能计入越界次数（否则断言永不为零）。 */
+static uint32_t nor_wrap_quiet(uint32_t addr)
+{
+    return (addr >= g_nor_total_size) ? (addr % g_nor_total_size) : addr;
+}
+
+#define nor_index(addr)  nor_wrap_counting(addr)
+
+static uint8_t nor_status(void)
+{
+    uint8_t s = 0U;
+    if (g_nor_busy_left > 0U) { s |= MOCK_NOR_SR_WIP; }
+    if (g_nor_wel)            { s |= MOCK_NOR_SR_WEL; }
+    return s;
+}
+
+/* 时基与器件一起前进：每轮询一次状态寄存器，过掉一个轮询间隔。 */
+static void nor_advance_time(void)
+{
+    if (g_nor_busy_left > 0U) {
+        g_nor_busy_left--;
+    }
+    mock_tick_advance(MOCK_NOR_POLL_INTERVAL_MS);
+}
+
+static bool nor_needs_addr(uint8_t cmd)
+{
+    return (cmd == MOCK_NOR_CMD_READ_DATA)
+        || (cmd == MOCK_NOR_CMD_FAST_READ)
+        || (cmd == MOCK_NOR_CMD_PAGE_PROGRAM)
+        || (cmd == MOCK_NOR_CMD_SECTOR_ERASE)
+        || (cmd == MOCK_NOR_CMD_BLOCK_ERASE_32K)
+        || (cmd == MOCK_NOR_CMD_BLOCK_ERASE_64K);
+}
+
+static void nor_erase(uint32_t addr, uint32_t size)
+{
+    uint32_t base;
+    uint32_t end;
+
+    /* 真器件：没有 WREN 的擦除被忽略，且不报错。这是驱动最容易漏的一步。 */
+    if (!g_nor_wel) {
+        return;
+    }
+    g_nor_wel = false;
+    if (size == 0U) { return; }
+
+    base = addr - (addr % size);
+    end  = base + size;
+    if (base >= g_nor_total_size) { return; }
+    if (end > g_nor_total_size)   { end = g_nor_total_size; }
+    memset(&g_nor[base], 0xFF, end - base);
+    g_nor_busy_left = g_nor_busy_polls;
+    g_nor_erase_count++;
+}
+
+static void nor_addr_complete(void)
+{
+    switch (g_nor_cmd) {
+    case MOCK_NOR_CMD_READ_DATA:
+    case MOCK_NOR_CMD_FAST_READ:
+        g_nor_cursor     = nor_index(g_nor_addr);
+        g_nor_dummy_left = (g_nor_cmd == MOCK_NOR_CMD_FAST_READ) ? 1U : 0U;
+        break;
+
+    case MOCK_NOR_CMD_PAGE_PROGRAM:
+        if (!g_nor_wel) {
+            /* 未 WREN ⇒ 整个 program 被忽略（真器件行为） */
+            g_nor_prog_active = false;
+            return;
+        }
+        g_nor_wel         = false;
+        g_nor_cursor      = nor_index(g_nor_addr);
+        g_nor_prog_active = true;
+        g_nor_program_count++;
+        break;
+
+    case MOCK_NOR_CMD_SECTOR_ERASE:
+        nor_erase(g_nor_addr, g_nor_sector_size);
+        break;
+
+    case MOCK_NOR_CMD_BLOCK_ERASE_32K:
+        nor_erase(g_nor_addr, MOCK_NOR_BLOCK_32K);
+        break;
+
+    case MOCK_NOR_CMD_BLOCK_ERASE_64K:
+        nor_erase(g_nor_addr, MOCK_NOR_BLOCK_64K);
+        break;
+
+    default:
+        break;
+    }
+}
+
+/* 一个数据字节进入器件（PAGE_PROGRAM 阶段） */
+static void nor_program_byte(uint8_t b)
+{
+    uint32_t page_off;
+    uint32_t page_base;
+    uint32_t idx;
+
+    if (!g_nor_prog_active) {
+        return;
+    }
+    idx = nor_index(g_nor_cursor);
+    /* NOR 只能把 1 写成 0 —— 这就是"写之前必须先擦"的根源。 */
+    g_nor[idx] &= b;
+
+    /* 页内回绕：越过页尾回到页首（真器件行为，也是驱动必须按页切分的原因） */
+    page_off  = g_nor_cursor % g_nor_page_size;
+    page_base = g_nor_cursor - page_off;
+    g_nor_cursor = page_base + ((page_off + 1U) % g_nor_page_size);
+}
+
+static void nor_tx_byte(uint8_t b)
+{
+    if (!g_nor_have_cmd) {
+        g_nor_have_cmd    = true;
+        g_nor_cmd         = b;
+        g_nor_addr        = 0U;
+        g_nor_addr_got    = 0U;
+        g_nor_dummy_left  = 0U;
+        g_nor_id_left     = 0U;
+        g_nor_prog_active = false;
+        switch (b) {
+        case MOCK_NOR_CMD_WRITE_ENABLE:
+            g_nor_wel = true;
+            break;
+        case MOCK_NOR_CMD_WRITE_DISABLE:
+            g_nor_wel = false;
+            break;
+        case MOCK_NOR_CMD_CHIP_ERASE:
+            if (g_nor_wel) {
+                g_nor_wel = false;
+                memset(g_nor, 0xFF, g_nor_total_size);
+                g_nor_busy_left = g_nor_busy_polls;
+                g_nor_erase_count++;
+            }
+            break;
+        case MOCK_NOR_CMD_READ_ID:
+            g_nor_id_left = 3U;
+            break;
+        default:
+            break;
+        }
+        return;
+    }
+
+    if (nor_needs_addr(g_nor_cmd) && g_nor_addr_got < 3U) {
+        g_nor_addr = (g_nor_addr << 8) | (uint32_t)b;
+        g_nor_addr_got++;
+        if (g_nor_addr_got == 3U) {
+            nor_addr_complete();
+        }
+        return;
+    }
+
+    if (g_nor_cmd == MOCK_NOR_CMD_PAGE_PROGRAM) {
+        nor_program_byte(b);
+    }
+}
+
+static uint8_t nor_rx_byte(void)
+{
+    uint8_t out = 0xFFU;
+
+    if (!g_nor_have_cmd) {
+        return out;
+    }
+    switch (g_nor_cmd) {
+    case MOCK_NOR_CMD_READ_ID:
+        if (g_nor_id_left > 0U) {
+            out = g_nor_jedec[3U - g_nor_id_left];
+            g_nor_id_left--;
+        }
+        break;
+
+    case MOCK_NOR_CMD_READ_STATUS:
+        out = nor_status();
+        nor_advance_time();
+        break;
+
+    case MOCK_NOR_CMD_READ_DATA:
+    case MOCK_NOR_CMD_FAST_READ:
+        if (g_nor_dummy_left > 0U) {
+            g_nor_dummy_left--;
+            break;
+        }
+        out = g_nor[nor_index(g_nor_cursor)];
+        g_nor_cursor = nor_wrap_quiet(g_nor_cursor + 1U);
+        break;
+
+    default:
+        break;
+    }
+    return out;
+}
+
+/* 片选边沿界定事务。CS 是普通 GPIO，mock 只能从 HAL_GPIO_WritePin 观察；
+ * 未绑定 CS 脚时（g_nor_cs_pin == 0）不做任何事 —— 那时 NOR 模型无法区分
+ * 事务，测试必须先调 mock_nor_bind_cs()，否则读命令会被当成地址字节。 */
+static void nor_cs_edge(uint16_t pin, bool selected)
+{
+    if (g_nor_cs_pin == 0U || pin != g_nor_cs_pin) {
+        return;
+    }
+    if (g_nor_cs_active == selected) {
+        return;
+    }
+    g_nor_cs_active = selected;
+    if (selected) {
+        /* 选中：开始新事务 */
+        g_nor_have_cmd    = false;
+        g_nor_addr_got    = 0U;
+        g_nor_dummy_left  = 0U;
+        g_nor_id_left     = 0U;
+        g_nor_prog_active = false;
+    } else {
+        /* 取消选中：一次 program 到此结束，器件开始忙 */
+        if (g_nor_prog_active) {
+            g_nor_busy_left   = g_nor_busy_polls;
+            g_nor_prog_active = false;
+        }
+        g_nor_have_cmd = false;
+    }
+}
+
+static bool spi_is_nor(void) { return g_spi_kind == MOCK_SPI_KIND_NOR; }
+
+void HAL_SPI_Init(SPI_HandleTypeDef *hspi) {
+    (void)hspi;
+}
+
+HAL_StatusTypeDef HAL_SPI_Transmit(SPI_HandleTypeDef *hspi, uint8_t *pTxData, uint16_t Size, uint32_t Timeout) {
+    uint16_t i;
+    uint8_t  reg;
+    (void)hspi; (void)Timeout;
+    if (spi_is_nor()) {
+        if (!g_nor_present) {
+            return HAL_ERROR;
+        }
+        for (i = 0U; i < Size; i++) {
+            nor_tx_byte((pTxData == NULL) ? 0xFFU : pTxData[i]);
+        }
+        return HAL_OK;
+    }
+    if (!g_spi_present) {
+        return HAL_ERROR;
+    }
+    g_spi_write_calls++;
+    if (pTxData == NULL || Size < 2) {
+        return HAL_OK;
+    }
+    reg = pTxData[0] & 0x7FU;
+    for (i = 1; i < Size && reg < MOCK_SPI_MEM_SIZE; i++) {
+        g_spi_mem[reg++] = pTxData[i];
+    }
+    return HAL_OK;
+}
+
+HAL_StatusTypeDef HAL_SPI_Receive(SPI_HandleTypeDef *hspi, uint8_t *pRxData, uint16_t Size, uint32_t Timeout) {
+    uint16_t i;
+    (void)hspi; (void)Timeout;
+    if (spi_is_nor()) {
+        if (!g_nor_present) {
+            return HAL_ERROR;
+        }
+        for (i = 0U; i < Size; i++) {
+            uint8_t b = nor_rx_byte();
+            if (pRxData != NULL) {
+                pRxData[i] = b;
+            }
+        }
+        return HAL_OK;
+    }
+    if (!g_spi_present) {
+        return HAL_ERROR;
+    }
+    if (pRxData) {
+        memset(pRxData, 0xFF, Size);
+    }
+    return HAL_OK;
+}
+
+HAL_StatusTypeDef HAL_SPI_TransmitReceive(SPI_HandleTypeDef *hspi, uint8_t *pTxData,
+                                          uint8_t *pRxData, uint16_t Size, uint32_t Timeout) {
+    uint16_t i;
+    uint8_t  reg;
+    (void)hspi; (void)Timeout;
+    if (spi_is_nor()) {
+        if (!g_nor_present) {
+            return HAL_ERROR;
+        }
+        for (i = 0U; i < Size; i++) {
+            uint8_t tx = (pTxData == NULL) ? 0xFFU : pTxData[i];
+            nor_tx_byte(tx);
+            if (pRxData != NULL) {
+                pRxData[i] = nor_rx_byte();
+            }
+        }
+        return HAL_OK;
+    }
+    if (!g_spi_present) {
+        return HAL_ERROR;
+    }
+    if (pTxData == NULL || Size == 0) {
+        return HAL_OK;
+    }
+    reg = pTxData[0] & 0x7FU;
+    if (pTxData[0] & 0x80U) {
+        /* register read: first RX byte is a dummy */
+        g_spi_read_calls++;
+        if (pRxData != NULL) {
+            pRxData[0] = 0x00;
+            for (i = 1; i < Size; i++) {
+                pRxData[i] = (reg < MOCK_SPI_MEM_SIZE) ? g_spi_mem[reg++] : 0x00;
+            }
+        }
+    } else {
+        /* register write */
+        g_spi_write_calls++;
+        for (i = 1; i < Size; i++) {
+            if (reg < MOCK_SPI_MEM_SIZE) {
+                g_spi_mem[reg++] = pTxData[i];
+            }
+        }
+        if (pRxData != NULL) {
+            memset(pRxData, 0, Size);
+        }
+    }
+    return HAL_OK;
+}
+
+/* ========== TIM mock for PWM ========== */
+static bool pwm_init_called = false;
+static uint8_t  g_tim_started[4] = {0};
+static uint32_t g_tim_cfg_count = 0;
+
+TIM_TypeDef mock_tim2_dev;
+
+void mock_tim_reset(void)
+{
+    pwm_init_called = false;
+    g_tim_cfg_count = 0;
+    memset(g_tim_started, 0, sizeof(g_tim_started));
+    memset(&mock_tim2_dev, 0, sizeof(mock_tim2_dev));
+}
+
+static uint32_t mock_tim_channel_index(uint32_t Channel)
+{
+    return (Channel >> 2U) & 0x3U;   /* TIM_CHANNEL_x -> 0..3 */
+}
+
+uint32_t mock_tim_get_compare(uint8_t channel)
+{
+    return (channel >= 1 && channel <= 4) ? mock_tim2_dev.CCR[channel - 1] : 0;
+}
+
+uint32_t mock_tim_get_arr(void)            { return mock_tim2_dev.ARR; }
+uint8_t  mock_tim_channel_started(uint8_t channel)
+{
+    return (channel >= 1 && channel <= 4) ? g_tim_started[channel - 1] : 0;
+}
+uint32_t mock_tim_config_count(void)       { return g_tim_cfg_count; }
+
+HAL_StatusTypeDef HAL_TIM_PWM_Init(TIM_HandleTypeDef *htim) {
+    (void)htim;
+    pwm_init_called = true;
+    return HAL_OK;
+}
+HAL_StatusTypeDef HAL_TIM_PWM_ConfigChannel(TIM_HandleTypeDef *htim, TIM_OC_InitTypeDef *sConfig, uint32_t Channel) {
+    uint32_t idx = mock_tim_channel_index(Channel);
+    (void)htim;
+    mock_tim2_dev.CCR[idx] = (sConfig != NULL) ? sConfig->Pulse : 0;
+    g_tim_cfg_count++;
+    return HAL_OK;
+}
+HAL_StatusTypeDef HAL_TIM_PWM_Start(TIM_HandleTypeDef *htim, uint32_t Channel) {
+    (void)htim;
+    g_tim_started[mock_tim_channel_index(Channel)] = 1;
+    return HAL_OK;
+}
+HAL_StatusTypeDef HAL_TIM_PWM_Stop(TIM_HandleTypeDef *htim, uint32_t Channel) {
+    (void)htim;
+    g_tim_started[mock_tim_channel_index(Channel)] = 0;
+    return HAL_OK;
+}
+bool mock_HAL_TIM_PWM_Init_called(void) { return pwm_init_called; }
+
+/* ========== ADC mock ========== */
+static bool adc_init_called = false;
+static uint32_t g_adc_raw = 0;
+
+HAL_StatusTypeDef HAL_ADC_Init(ADC_HandleTypeDef *hadc) {
+    (void)hadc;
+    adc_init_called = true;
+    return HAL_OK;
+}
+HAL_StatusTypeDef HAL_ADC_ConfigChannel(ADC_HandleTypeDef *hadc, ADC_ChannelConfTypeDef *sConfig) {
+    (void)hadc; (void)sConfig;
+    return HAL_OK;
+}
+HAL_StatusTypeDef HAL_ADC_Start(ADC_HandleTypeDef *hadc) {
+    (void)hadc;
+    return HAL_OK;
+}
+void HAL_ADC_PollForConversion(ADC_HandleTypeDef *hadc, uint32_t Timeout) {
+    (void)hadc; (void)Timeout;
+}
+uint32_t HAL_ADC_GetValue(ADC_HandleTypeDef *hadc) {
+    (void)hadc;
+    return g_adc_raw;
+}
+
+void mock_adc_set_raw(uint32_t raw) { g_adc_raw = raw; }
+bool mock_HAL_ADC_Init_called(void) { return adc_init_called; }
+
+/* ========== UART mock ========== */
+static bool uart_init_called = false;
+static bool uart_transmit_called = false;
+static bool uart_receive_called = false;
+static uint8_t uart_tx_buf[MOCK_UART_TX_BUF_SIZE];
+static uint16_t uart_tx_len = 0;
+
+HAL_StatusTypeDef HAL_UART_Init(UART_HandleTypeDef *huart) {
+    (void)huart;
+    uart_init_called = true;
+    return HAL_OK;
+}
+HAL_StatusTypeDef HAL_UART_DeInit(UART_HandleTypeDef *huart) {
+    (void)huart;
+    return HAL_OK;
+}
+HAL_StatusTypeDef HAL_UART_Transmit(UART_HandleTypeDef *huart, uint8_t *pData, uint16_t Size, uint32_t Timeout) {
+    (void)huart; (void)Timeout;
+    uart_transmit_called = true;
+    if (uart_tx_len + Size <= sizeof(uart_tx_buf)) {
+        memcpy(&uart_tx_buf[uart_tx_len], pData, Size);
+        uart_tx_len += Size;
+    }
+    return HAL_OK;
+}
+HAL_StatusTypeDef HAL_UART_Receive(UART_HandleTypeDef *huart, uint8_t *pData, uint16_t Size, uint32_t Timeout) {
+    (void)huart; (void)pData; (void)Size; (void)Timeout;
+    uart_receive_called = true;
+    return HAL_OK;
+}
+void HAL_UART_Receive_IT(UART_HandleTypeDef *huart, uint8_t *pData, uint16_t Size) {
+    (void)huart; (void)pData; (void)Size;
+    /* Callback is triggered by the real UART ISR;
+     * tests should call HAL_UART_RxCpltCallback directly. */
+}
+bool mock_HAL_UART_Init_called(void) { return uart_init_called; }
+bool mock_HAL_UART_Transmit_called(void) { return uart_transmit_called; }
+void mock_HAL_UART_Transmit_reset(void) {
+    uart_transmit_called = false;
+    uart_tx_len = 0;
+    memset(uart_tx_buf, 0, sizeof(uart_tx_buf));
+}
+void mock_HAL_UART_Transmit_get_tx_data(uint8_t **buf, uint16_t *len) {
+    *buf = uart_tx_buf;
+    *len = uart_tx_len;
+}
+bool mock_HAL_UART_Receive_called(void) { return uart_receive_called; }
+void mock_HAL_UART_Receive_reset(void) { uart_receive_called = false; }
+
+/* ========== IWDG mock ========== */
+static bool iwdg_init_called = false;
+static bool iwdg_refresh_called = false;
+/* Lets a test drive HAL_IWDG_Init into its failure path, which must trigger
+ * the driver's fail-safe reset instead of silently continuing. */
+static bool iwdg_init_fail = false;
+
+HAL_StatusTypeDef HAL_IWDG_Init(IWDG_HandleTypeDef *hiwdg) {
+    (void)hiwdg;
+    iwdg_init_called = true;
+    return iwdg_init_fail ? HAL_ERROR : HAL_OK;
+}
+HAL_StatusTypeDef HAL_IWDG_Refresh(IWDG_HandleTypeDef *hiwdg) {
+    (void)hiwdg;
+    iwdg_refresh_called = true;
+    return HAL_OK;
+}
+bool mock_HAL_IWDG_Init_called(void) { return iwdg_init_called; }
+bool mock_HAL_IWDG_Refresh_called(void) { return iwdg_refresh_called; }
+
+void mock_HAL_IWDG_set_init_fail(bool fail) { iwdg_init_fail = fail; }
+
+void mock_HAL_IWDG_reset(void) {
+    iwdg_init_called = false;
+    iwdg_refresh_called = false;
+    iwdg_init_fail = false;
+}
+
+/* ========== Flash mock：512 KB RAM 镜像 + 真语义 ========== */
+/*
+ * 见 mock_hal.h 的说明。要点：
+ *   · 擦除整页写 0xFF；
+ *   · 双字编程按位 1→0；若目标位已经是 0 就报错（= 未擦除就编程）；
+ *   · 未解锁 / 类型错 / 非 8 字节对齐 / 越界 → 报错并计数；
+ *   · 页号语义按运行期 DBANK 位决定（单 bank 为全局页号，双 bank 为 bank 内页号），
+ *     与 HAL_FLASHEx_Erase 的行为一致。
+ */
+static uint8_t  mock_flash_fallback[MOCK_FLASH_MAX_KB * 1024U];
+static uint8_t *mock_flash_mem = NULL;      /* 惰性建立，见 flash_mem() */
+static int      mock_flash_mapped = 0;
+
+/* ---------------------------------------------------------------------------
+ * 把 Flash 存储**放到它真实的地址上**
+ *
+ * 真机上 Flash 是内存映射的：`memcpy(dst, (const void *)0x08040000, n)` 是
+ * 完全正确的写法，`drv_fota` 的读回路径就是这么干的。而主机上 0x08000000
+ * 什么都没有 —— 同一行代码会直接段错误（本仓库第一次跑 L5 协议测试台时
+ * 就是这么崩的，而且因为 stdout 有缓冲，连"崩在哪一条用例"都看不到）。
+ *
+ * 两种修法里这一个是更好的那个：让**模型的存储**位于真实地址，而不是让
+ * 被测代码加 `#ifdef TEST` 绕开。理由与"不做语义替身"一致 —— 一旦生成码里
+ * 出现 test-only 分支，主机上跑的就不再是目标上跑的那份代码了（A9 的形态）。
+ *
+ * 失败（地址被占用）时退回内部数组，`mock_flash_*` 访问器照常工作；但"按
+ * 地址直接取 Flash"的代码不能工作，所以 `mock_flash_is_mapped()` 必须被
+ * 依赖它的测试显式检查 —— 宁可报"映射不可用"，也不要一个段错误。
+ * ------------------------------------------------------------------------ */
+
+#if defined(_WIN32)
+/*
+ * ⚠️ 这里**刻意不** `#include <windows.h>`。
+ *
+ * 那个头会定义 `interface` / `small` / `near` / `ERROR` 等一大票短名字宏，
+ * 而 mock_hal.h 本身就把 CMSIS 的 `__I` / `__IO` 定义成了宏 —— MinGW 的
+ * <windows.h> 会拉进一批 SSE/AVX intrinsics 头，它们用 `__I` 当形参名，
+ * 于是 `__I` 被展开成 `volatile`，报出一串
+ *
+ *     error: expected expression before 'volatile'
+ *     mock_hal.h:12:20: note: in expansion of macro '__I'
+ *
+ * 位置指在**宏定义那一行**，完全看不出根因（第一次撞上时排查了很久）。
+ * 本文件只需要一个 Win32 原语，直接声明它比引入整套 Windows 宏干净得多。
+ */
+#ifndef MOCK_VIRTUALALLOC_DECLARED
+#define MOCK_VIRTUALALLOC_DECLARED
+__declspec(dllimport) void *__stdcall VirtualAlloc(void *lpAddress,
+                                                   size_t dwSize,
+                                                   unsigned long flAllocationType,
+                                                   unsigned long flProtect);
+#endif
+#define MOCK_MEM_RESERVE      0x00002000UL
+#define MOCK_MEM_COMMIT       0x00001000UL
+#define MOCK_PAGE_READWRITE   0x04UL
+
+static int mock_flash_map_at(uint8_t **out)
+{
+    void *p = VirtualAlloc((void *)(uintptr_t)MOCK_FLASH_BASE,
+                           (size_t)(MOCK_FLASH_MAX_KB * 1024U),
+                           MOCK_MEM_RESERVE | MOCK_MEM_COMMIT,
+                           MOCK_PAGE_READWRITE);
+    if (p == NULL) {
+        return 0;
+    }
+    *out = (uint8_t *)p;
+    return 1;
+}
+#else
+#include <sys/mman.h>
+static int mock_flash_map_at(uint8_t **out)
+{
+    void *p = mmap((void *)(uintptr_t)MOCK_FLASH_BASE,
+                   (size_t)(MOCK_FLASH_MAX_KB * 1024U),
+                   PROT_READ | PROT_WRITE,
+                   MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+    if (p == MAP_FAILED) {
+        return 0;
+    }
+    *out = (uint8_t *)p;
+    return 1;
+}
+#endif
+
+int mock_flash_map(void)
+{
+    if (mock_flash_mem != NULL) {
+        return mock_flash_mapped;
+    }
+    if (mock_flash_map_at(&mock_flash_mem) != 0) {
+        mock_flash_mapped = 1;
+        /* 刚映射出来的页面是 0x00，不是擦除态 —— 立刻整片置 0xFF，
+         * 保证"映射成功"与"退回数组"两条路径的初值一致。 */
+        memset(mock_flash_mem, 0xFF, (size_t)(MOCK_FLASH_MAX_KB * 1024U));
+        return 1;
+    }
+    mock_flash_mem    = mock_flash_fallback;
+    mock_flash_mapped = 0;
+    memset(mock_flash_mem, 0xFF, (size_t)(MOCK_FLASH_MAX_KB * 1024U));
+    return 0;
+}
+
+int mock_flash_is_mapped(void) { return mock_flash_mapped; }
+
+/* 惰性解析：任何一次 Flash 访问之前都会把存储准备好。 */
+static uint8_t *flash_mem(void)
+{
+    if (mock_flash_mem == NULL) {
+        (void)mock_flash_map();
+    }
+    return mock_flash_mem;
+}
+static volatile FLASH_TypeDef mock_flash_regs;
+volatile FLASH_TypeDef *FLASH = &mock_flash_regs;
+
+uint32_t mock_flash_size_kb = MOCK_FLASH_MAX_KB;
+
+static bool     flash_erase_called  = false;
+/* ⚠️ 锁状态**不再**是独立变量，而是 `FLASH->CR` 的 LOCK 位。
+ *
+ * 独立变量与寄存器分家的形态很隐蔽：mock 认为"已上锁"，而 `FLASH->CR`
+ * 读出来是 0，于是"读 FLASH->CR 判断锁状态"的代码（真实的 HAL 就是这么做的）
+ * 在主机上得到与目标相反的结论。让寄存器本身成为唯一真源，
+ * 这类"mock 与硅片语义不一致"就没有存在的余地。 */
+#define flash_locked                ((FLASH->CR & FLASH_CR_LOCK) != 0U)
+static uint32_t flash_program_count = 0;
+static uint32_t flash_erase_count   = 0;
+static uint32_t flash_program_fail  = 0;
+static uint32_t flash_erase_fail    = 0;
+
+static int flash_offset_of(uint32_t addr, uint32_t *off)
+{
+    if (addr < MOCK_FLASH_BASE) {
+        return -1;
+    }
+    *off = addr - MOCK_FLASH_BASE;
+    if (*off >= (uint32_t)(MOCK_FLASH_MAX_KB * 1024U)) {
+        return -1;
+    }
+    return 0;
+}
+
+uint8_t *mock_flash_base(void) { return flash_mem(); }
+
+uint8_t mock_flash_peek(uint32_t addr)
+{
+    uint32_t off;
+    return (flash_offset_of(addr, &off) == 0) ? flash_mem()[off] : 0xFFU;
+}
+
+void mock_flash_poke(uint32_t addr, uint8_t val)
+{
+    uint32_t off;
+    if (flash_offset_of(addr, &off) == 0) {
+        flash_mem()[off] = val;
+    }
+}
+
+void mock_flash_set_dbank(uint32_t enabled)
+{
+    if (enabled != 0U) {
+        FLASH->OPTR |= FLASH_OPTR_DUAL_BANK;
+    } else {
+        FLASH->OPTR &= ~FLASH_OPTR_DUAL_BANK;
+    }
+}
+
+uint32_t mock_flash_get_dbank(void)
+{
+    return (FLASH->OPTR & FLASH_OPTR_DUAL_BANK) ? 1U : 0U;
+}
+
+void mock_flash_set_size_kb(uint32_t kb) { mock_flash_size_kb = kb; }
+
+HAL_StatusTypeDef HAL_FLASH_Unlock(void) {
+    /* 与真机 HAL 一致：已经是解锁态时直接返回 HAL_OK（幂等）。
+     * 这一点很重要 —— 调用方"重复解锁"是常见写法，若这里返回错误，
+     * 主机上会失败而目标上不会。 */
+    FLASH->CR &= ~((uint32_t)FLASH_CR_LOCK);
+    return HAL_OK;
+}
+
+HAL_StatusTypeDef HAL_FLASH_Lock(void) {
+    FLASH->CR |= (uint32_t)FLASH_CR_LOCK;
+    return HAL_OK;
+}
+
+HAL_StatusTypeDef HAL_FLASH_Program(uint32_t TypeProgram, uint32_t Address, uint64_t Data) {
+    uint32_t off;
+    uint32_t i;
+
+    flash_program_count++;
+
+    if (flash_locked) {
+        flash_program_fail++;
+        return HAL_ERROR;
+    }
+    if (TypeProgram != FLASH_TYPEPROGRAM_DOUBLEWORD) {
+        flash_program_fail++;
+        return HAL_ERROR;
+    }
+    if ((Address & 0x7U) != 0U) {
+        flash_program_fail++;                       /* STM32G0 只支持双字编程 */
+        return HAL_ERROR;
+    }
+    if (flash_offset_of(Address, &off) != 0
+        || (off + 8U) > (uint32_t)(MOCK_FLASH_MAX_KB * 1024U)) {
+        flash_program_fail++;
+        return HAL_ERROR;
+    }
+
+    for (i = 0U; i < 8U; i++) {
+        uint8_t want = (uint8_t)((Data >> (8U * i)) & 0xFFU);
+        uint8_t cur  = flash_mem()[off + i];
+        if ((uint8_t)(cur & want) != want) {
+            /* Flash 只能 1→0。要求把 0 写回 1（典型场景：忘了先擦除）时
+             * 真实硬件置 PGERR 并留下中间结果 —— 这里如实报错。 */
+            flash_program_fail++;
+            return HAL_ERROR;
+        }
+        flash_mem()[off + i] = (uint8_t)(cur & want);
+    }
+    return HAL_OK;
+}
+
+HAL_StatusTypeDef HAL_FLASHEx_Erase(FLASH_EraseInitTypeDef *pEraseInit, uint32_t *PageError) {
+    uint32_t dbank;
+    uint32_t total;
+    uint32_t bank_size;
+    uint32_t base;
+    uint32_t index;
+    uint32_t pages_in_unit;
+
+    flash_erase_called = true;
+    flash_erase_count++;
+    if (PageError) {
+        *PageError = 0xFFFFFFFFU;
+    }
+
+    if (pEraseInit == NULL
+        || pEraseInit->TypeErase != FLASH_TYPEERASE_PAGES
+        || pEraseInit->NbPages == 0U) {
+        flash_erase_fail++;
+        return HAL_ERROR;
+    }
+    if (flash_locked) {
+        flash_erase_fail++;
+        return HAL_ERROR;
+    }
+
+    total     = mock_flash_size_kb * 1024U;
+    dbank     = mock_flash_get_dbank();
+
+    if (dbank != 0U) {
+        bank_size = total / 2U;
+        if (pEraseInit->Banks == FLASH_BANK_2) {
+            base = bank_size;
+        } else if (pEraseInit->Banks == FLASH_BANK_1) {
+            base = 0U;
+        } else {
+            flash_erase_fail++;
+            return HAL_ERROR;
+        }
+        pages_in_unit = bank_size / MOCK_FLASH_PAGE_SIZE;
+    } else {
+        /* 单 bank：只有 Bank1 合法，页号是**全局**的（与 HAL 在非双 bank
+         * 器件上强制 Banks = FLASH_BANK_1 的行为一致）。 */
+        if (pEraseInit->Banks != FLASH_BANK_1) {
+            flash_erase_fail++;
+            return HAL_ERROR;
+        }
+        base          = 0U;
+        pages_in_unit = total / MOCK_FLASH_PAGE_SIZE;
+    }
+
+    if ((pEraseInit->Page >= pages_in_unit)
+        || (pEraseInit->NbPages > (pages_in_unit - pEraseInit->Page))) {
+        if (PageError) { *PageError = pEraseInit->Page; }
+        flash_erase_fail++;
+        return HAL_ERROR;
+    }
+
+    for (index = pEraseInit->Page;
+         index < (pEraseInit->Page + pEraseInit->NbPages);
+         index++) {
+        uint32_t off = base + (index * MOCK_FLASH_PAGE_SIZE);
+        if ((off + MOCK_FLASH_PAGE_SIZE) > (uint32_t)(MOCK_FLASH_MAX_KB * 1024U)) {
+            if (PageError) { *PageError = index; }
+            flash_erase_fail++;
+            return HAL_ERROR;
+        }
+        memset(&flash_mem()[off], 0xFF, MOCK_FLASH_PAGE_SIZE);
+    }
+    return HAL_OK;
+}
+
+void mock_flash_reset(void) {
+    (void)mock_flash_map();
+    memset(flash_mem(), 0xFF, (size_t)(MOCK_FLASH_MAX_KB * 1024U));
+    flash_erase_called  = false;
+    flash_program_count = 0;
+    flash_erase_count   = 0;
+    flash_program_fail  = 0;
+    flash_erase_fail    = 0;
+    mock_flash_size_kb  = MOCK_FLASH_MAX_KB;
+    FLASH->OPTR         = 0U;      /* 默认单 bank；用例可显式切成双 bank */
+    FLASH->SR           = 0U;
+    FLASH->CR           = (uint32_t)FLASH_CR_LOCK;   /* 复位后 Flash 是上锁的 */
+}
+
+bool     mock_flash_get_erase_called(void)  { return flash_erase_called; }
+uint32_t mock_flash_get_program_count(void) { return flash_program_count; }
+uint32_t mock_flash_get_erase_count(void)   { return flash_erase_count; }
+bool     mock_flash_is_locked(void)         { return flash_locked; }
+uint32_t mock_flash_get_program_fail(void)  { return flash_program_fail; }
+uint32_t mock_flash_get_erase_fail(void)    { return flash_erase_fail; }
+
+/* ========== FreeRTOS stubs ========== */
+/*
+ * Queue-allocation failure injection.
+ *
+ * EventMgr_Init() and xTaskCreate() failure paths are only reachable when the
+ * RTOS cannot supply the object, which on the host never happens by default -
+ * so those paths used to be untestable and were in fact missing (P2-3).  This
+ * knob lets a test model heap exhaustion.
+ */
+static int mock_queue_create_fail = 0;
+static int mock_queue_create_calls = 0;
+
+void mock_xQueueCreate_fail_next(int enable) {
+    mock_queue_create_fail = enable ? 1 : 0;
+    mock_queue_create_calls = 0;
+}
+
+int mock_xQueueCreate_call_count(void) { return mock_queue_create_calls; }
+
+QueueHandle_t xQueueCreate(uint32_t length, uint32_t itemSize) {
+    (void)length; (void)itemSize;
+    mock_queue_create_calls++;
+    if (mock_queue_create_fail) {
+        return NULL;
+    }
+    return (QueueHandle_t)1;
+}
+
+/* ---- Queue inject support (for testing queue consumers) ---- */
+#define MOCK_QUEUE_BUF_SIZE  32
+static uint8_t mock_queue_buf[MOCK_QUEUE_BUF_SIZE];
+static uint32_t mock_queue_len = 0;
+static uint32_t mock_queue_pos = 0;
+static QueueHandle_t mock_queue_target = NULL;
+
+/* ---- xQueueSend capture ---- */
+static QueueHandle_t last_send_queue = NULL;
+static uint8_t last_send_item[MOCK_QUEUE_BUF_SIZE];
+static uint32_t last_send_size = 0;
+
+void mock_queue_inject(QueueHandle_t queue, const void *data, uint32_t size)
+{
+    mock_queue_target = queue;
+    mock_queue_len = size < MOCK_QUEUE_BUF_SIZE ? size : MOCK_QUEUE_BUF_SIZE;
+    memcpy(mock_queue_buf, data, mock_queue_len);
+    mock_queue_pos = 0;
+}
+
+void mock_queue_reset(void)
+{
+    mock_queue_len = 0;
+    mock_queue_pos = 0;
+    mock_queue_target = NULL;
+    last_send_queue = NULL;
+    last_send_size = 0;
+}
+
+QueueHandle_t mock_xQueueSend_get_last_queue(void)
+{
+    return last_send_queue;
+}
+
+void mock_xQueueSend_get_last_item(void *buf, uint32_t size)
+{
+    memcpy(buf, last_send_item, size < last_send_size ? size : last_send_size);
+}
+
+BaseType_t xQueueReceive(QueueHandle_t queue, void *buffer, TickType_t wait)
+{
+    (void)wait;
+    if (queue == mock_queue_target && mock_queue_pos < mock_queue_len) {
+        uint32_t remaining = mock_queue_len - mock_queue_pos;
+        memcpy(buffer, &mock_queue_buf[mock_queue_pos], remaining);
+        mock_queue_pos += remaining;
+        return pdTRUE;
+    }
+    return pdFALSE;
+}
+BaseType_t xQueueSend(QueueHandle_t queue, const void *item, TickType_t wait) {
+    (void)wait;
+    last_send_queue = queue;
+    if (item) {
+        last_send_size = MOCK_QUEUE_BUF_SIZE;
+        memcpy(last_send_item, item, last_send_size);
+    }
+    return pdPASS;
+}
+BaseType_t xQueueSendFromISR(QueueHandle_t queue, const void *item, BaseType_t *pxWoken) {
+    (void)queue; (void)item;
+    if (pxWoken) *pxWoken = pdFALSE;
+    return pdPASS;
+}
+BaseType_t xTaskNotify(TaskHandle_t task, uint32_t value, eNotifyAction action) {
+    (void)task; (void)value; (void)action;
+    return pdPASS;
+}
+BaseType_t xTaskNotifyFromISR(TaskHandle_t task, uint32_t value, eNotifyAction action, BaseType_t *pxWoken) {
+    (void)task; (void)value; (void)action;
+    if (pxWoken) *pxWoken = pdFALSE;
+    return pdPASS;
+}
+void portYIELD_FROM_ISR(BaseType_t xWoken) { (void)xWoken; }
+void taskENTER_CRITICAL(void) {}
+void taskEXIT_CRITICAL(void) {}
+void *pvPortMalloc(size_t size) { return malloc(size); }
+void vPortFree(void *ptr) { free(ptr); }
+void vTaskDelay(TickType_t ticks) { (void)ticks; }
+
+/* ========== Semaphore stubs (for CLI driver) ========== */
+static bool mock_sem_given = false;
+
+SemaphoreHandle_t xSemaphoreCreateBinary(void) {
+    mock_sem_given = false;
+    return (SemaphoreHandle_t)1;
+}
+
+BaseType_t xSemaphoreGiveFromISR(SemaphoreHandle_t sem, BaseType_t *pxHigherPriorityTaskWoken) {
+    (void)sem;
+    mock_sem_given = true;
+    if (pxHigherPriorityTaskWoken) *pxHigherPriorityTaskWoken = pdFALSE;
+    return pdPASS;
+}
+
+BaseType_t xSemaphoreTake(SemaphoreHandle_t sem, TickType_t xTicksToWait) {
+    (void)sem; (void)xTicksToWait;
+    if (mock_sem_given) {
+        mock_sem_given = false;
+        return pdPASS;
+    }
+    return pdFALSE;
+}
+
+/* ========== Task info stubs (for CLI built-in commands) ========== */
+static TickType_t mock_tick_count = 0;
+
+TickType_t xTaskGetTickCount(void) {
+    return mock_tick_count;
+}
+
+void mock_task_set_tick_count(TickType_t ticks) {
+    mock_tick_count = ticks;
+}
+
+uint32_t xPortGetFreeHeapSize(void) {
+    return 4096;
+}
+
+void vTaskList(char *pcWriteBuffer) {
+    if (pcWriteBuffer) {
+        strcpy(pcWriteBuffer, "cli\tR\t4\t200\r\nIDLE\tR\t0\t50\r\n");
+    }
+}
+
+/* ========== CMSIS system reset stub ========== */
+static bool mock_reset_called = false;
+
+void NVIC_SystemReset(void) {
+    mock_reset_called = true;
+}
+
+bool mock_NVIC_SystemReset_called(void) {
+    return mock_reset_called;
+}
+
+void mock_NVIC_SystemReset_reset(void) {
+    mock_reset_called = false;
+}
+
+/* ========== Other HAL stubs ========== */
+static uint32_t mock_hal_tick = 0;
+uint32_t HAL_GetTick(void) { return mock_hal_tick; }
+void mock_tick_advance(uint32_t ms) { mock_hal_tick += ms; }
+void mock_tick_reset(void) { mock_hal_tick = 0; }
+void HAL_Delay(uint32_t ms) { (void)ms; }
+void HAL_InitTick(uint32_t TickPriority) { (void)TickPriority; }
+void HAL_TIM_Base_Start_IT(TIM_HandleTypeDef *htim) { (void)htim; }
+
+/* ========== I2C mock: multi-device register model ==========
+ * Emulates several I2C slaves (identified by 7-bit address) on one bus.
+ * Test code uses mock_i2c_add_device() to attach a device and
+ * mock_i2c_set/get_reg() to inspect or drive its register image.
+ * ============================================================== */
+#define MOCK_I2C_MAX_DEVICES 8
+#define MOCK_I2C_MEM_SIZE    128
+
+typedef struct {
+    uint8_t addr;       /* 7-bit slave address */
+    uint8_t present;
+    uint8_t mem[MOCK_I2C_MEM_SIZE];
+} mock_i2c_dev_t;
+
+static mock_i2c_dev_t g_i2c_devs[MOCK_I2C_MAX_DEVICES];
+static uint32_t g_i2c_read_calls  = 0;
+static uint32_t g_i2c_write_calls = 0;
+static uint8_t  g_i2c_last_dev    = 0xFF;
+
+void mock_i2c_reset(void)
+{
+    memset(g_i2c_devs, 0, sizeof(g_i2c_devs));
+    g_i2c_read_calls  = 0;
+    g_i2c_write_calls = 0;
+    g_i2c_last_dev    = 0xFF;
+}
+
+static mock_i2c_dev_t *mock_i2c_find(uint8_t addr)
+{
+    for (int i = 0; i < MOCK_I2C_MAX_DEVICES; i++) {
+        if (g_i2c_devs[i].present && g_i2c_devs[i].addr == addr) {
+            return &g_i2c_devs[i];
+        }
+    }
+    return NULL;
+}
+
+void mock_i2c_add_device(uint8_t addr, const uint8_t *init, uint32_t len)
+{
+    int slot = -1;
+    for (int i = 0; i < MOCK_I2C_MAX_DEVICES; i++) {
+        if (!g_i2c_devs[i].present) {
+            slot = i;
+            break;
+        }
+    }
+    if (slot < 0) {
+        return;
+    }
+    g_i2c_devs[slot].addr    = addr;
+    g_i2c_devs[slot].present = 1;
+    memset(g_i2c_devs[slot].mem, 0, sizeof(g_i2c_devs[slot].mem));
+    if (init != NULL) {
+        if (len > MOCK_I2C_MEM_SIZE) {
+            len = MOCK_I2C_MEM_SIZE;
+        }
+        memcpy(g_i2c_devs[slot].mem, init, len);
+    }
+}
+
+void mock_i2c_set_reg(uint8_t addr, uint8_t reg, uint8_t val)
+{
+    mock_i2c_dev_t *d = mock_i2c_find(addr);
+    if (d != NULL && reg < MOCK_I2C_MEM_SIZE) {
+        d->mem[reg] = val;
+    }
+}
+
+uint8_t mock_i2c_get_reg(uint8_t addr, uint8_t reg)
+{
+    mock_i2c_dev_t *d = mock_i2c_find(addr);
+    if (d == NULL || reg >= MOCK_I2C_MEM_SIZE) {
+        return 0;
+    }
+    return d->mem[reg];
+}
+
+uint32_t mock_i2c_read_count(void)  { return g_i2c_read_calls; }
+uint32_t mock_i2c_write_count(void) { return g_i2c_write_calls; }
+uint8_t  mock_i2c_last_dev_addr(void) { return g_i2c_last_dev; }
+
+HAL_StatusTypeDef HAL_I2C_Mem_Read(I2C_HandleTypeDef *hi2c, uint16_t DevAddress,
+                                   uint16_t MemAddress, uint16_t MemAddSize,
+                                   uint8_t *pData, uint16_t Size, uint32_t Timeout) {
+    mock_i2c_dev_t *d;
+    uint8_t addr = (uint8_t)(DevAddress >> 1);
+    (void)hi2c; (void)MemAddSize; (void)Timeout;
+    g_i2c_last_dev = addr;
+    g_i2c_read_calls++;
+    d = mock_i2c_find(addr);
+    if (d == NULL || (uint32_t)MemAddress + Size > MOCK_I2C_MEM_SIZE) {
+        return HAL_ERROR;
+    }
+    if (pData != NULL) {
+        memcpy(pData, &d->mem[MemAddress], Size);
+    }
+    return HAL_OK;
+}
+
+HAL_StatusTypeDef HAL_I2C_Mem_Write(I2C_HandleTypeDef *hi2c, uint16_t DevAddress,
+                                    uint16_t MemAddress, uint16_t MemAddSize,
+                                    uint8_t *pData, uint16_t Size, uint32_t Timeout) {
+    mock_i2c_dev_t *d;
+    uint8_t addr = (uint8_t)(DevAddress >> 1);
+    (void)hi2c; (void)MemAddSize; (void)Timeout;
+    g_i2c_last_dev = addr;
+    g_i2c_write_calls++;
+    d = mock_i2c_find(addr);
+    if (d == NULL || pData == NULL ||
+        (uint32_t)MemAddress + Size > MOCK_I2C_MEM_SIZE) {
+        return HAL_ERROR;
+    }
+    memcpy(&d->mem[MemAddress], pData, Size);
+    return HAL_OK;
+}
+
+HAL_StatusTypeDef HAL_I2C_IsDeviceReady(I2C_HandleTypeDef *hi2c, uint16_t DevAddress,
+                                        uint32_t Trials, uint32_t Timeout) {
+    uint8_t addr = (uint8_t)(DevAddress >> 1);
+    (void)hi2c; (void)Trials; (void)Timeout;
+    g_i2c_last_dev = addr;
+    return (mock_i2c_find(addr) != NULL) ? HAL_OK : HAL_ERROR;
+}
+
+HAL_StatusTypeDef HAL_I2C_Master_Transmit(I2C_HandleTypeDef *hi2c, uint16_t DevAddress,
+                                          uint8_t *pData, uint16_t Size, uint32_t Timeout) {
+    (void)hi2c; (void)pData; (void)Size; (void)Timeout;
+    g_i2c_last_dev = (uint8_t)(DevAddress >> 1);
+    g_i2c_write_calls++;
+    return HAL_OK;
+}
+
+HAL_StatusTypeDef HAL_I2C_Master_Receive(I2C_HandleTypeDef *hi2c, uint16_t DevAddress,
+                                         uint8_t *pData, uint16_t Size, uint32_t Timeout) {
+    (void)hi2c; (void)Timeout;
+    g_i2c_last_dev = (uint8_t)(DevAddress >> 1);
+    g_i2c_read_calls++;
+    if (pData != NULL) {
+        memset(pData, 0xFF, Size);
+    }
+    return HAL_OK;
+}

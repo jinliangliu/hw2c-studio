@@ -1,0 +1,246 @@
+{#
+event_mgr.c.j2 - Central event manager task
+
+Auto-generated — do not edit manually.
+#}
+
+/** @file  event_mgr.c
+ *  @brief Central event manager — FreeRTOS queue-based event dispatch
+ *
+ *  Consumes event_queue, dispatches to state machine or legacy handlers.
+ */
+#ifdef TEST
+#include "mock_hal.h"
+#else
+#include "FreeRTOS.h"
+#include "task.h"
+#include "queue.h"
+#endif
+
+#include "event_mgr.h"
+#include "hw2c_fault.h"
+/* 事件派发是"当前在跑什么"的一条关键线索（FR-15.7）。 */
+#include "hw2c_diag.h"
+
+/* ---- Typed event post functions (from behavior.events contract) ---- */
+{% for evt in events %}
+{% if evt.payload and evt.payload.type in ('float', 'uint32') %}
+{% set c_type = 'float' if evt.payload.type == 'float' else 'uint32_t' %}
+{% set p_field = 'f' if evt.payload.type == 'float' else 'raw' %}
+int event_post_{{ evt.name | lower }}({{ c_type }} value)
+{
+    event_t e = { .id = EVENT_{{ evt.name }}, .param = 0, .payload.{{ p_field }} = 0 };
+{% if evt.payload.range and evt.payload.range | length == 2 %}
+    /* range clamp from the events contract */
+    if (value < ({{ c_type }}){{ evt.payload.range[0] }}) {
+        value = ({{ c_type }}){{ evt.payload.range[0] }};
+    }
+    if (value > ({{ c_type }}){{ evt.payload.range[1] }}) {
+        value = ({{ c_type }}){{ evt.payload.range[1] }};
+    }
+{% endif %}
+    e.payload.{{ p_field }} = value;
+    return xQueueSend(event_queue, &e, 0) == pdTRUE ? 0 : -1;
+}
+{% endif %}
+{% endfor %}
+
+{% if has_log %}
+#ifndef TEST
+#include "drv_log.h"
+#endif
+{% endif %}
+
+{% if has_behavior %}
+#ifndef TEST
+#include "statemachine.h"
+#endif
+{% endif %}
+
+{% if has_telemetry %}
+#ifndef TEST
+#include "telemetry.h"
+#endif
+{% endif %}
+
+{% if has_power_mgr %}
+#ifndef TEST
+#include "power_mgr.h"
+#endif
+{% endif %}
+
+{% if drivers %}
+#ifndef TEST
+{% for drv in drivers if drv.header_template %}
+#include "drv_{{ drv.name }}.h"
+{% endfor %}
+#endif
+{% endif %}
+
+{% if has_led_task and led_task_name %}
+extern TaskHandle_t {{ led_task_name }}_handle;
+{% endif %}
+
+{% if has_led %}
+#ifndef TEST
+#include "stm32g0xx_hal.h"
+{% for pin in pins %}
+{% if pin.label == 'LED' %}
+#define LED_GPIO_Port  GPIO{{ pin.id | pin_port }}
+#define LED_GPIO_Pin   GPIO_PIN_{{ pin.id | pin_number }}
+{% endif %}
+{% endfor %}
+#endif /* !TEST */
+{% endif %}
+
+/* event_queue 在真实环境和测试环境中都由此定义 */
+QueueHandle_t event_queue = NULL;
+
+{% if has_btn_task or has_btn_component %}
+/* Raw button event queue — consumed by btn_task or btn_component for gesture detection */
+QueueHandle_t btn_queue = NULL;
+{% endif %}
+
+/* 内部处理器（无业务流时使用） */
+{% if not has_behavior %}
+static void handle_minute_tick(void);
+static void handle_hour_tick(void);
+static void handle_button_press(void);
+static void handle_button_release(void);
+{% for p in peripherals %}
+{% if p.type == 'I2C_Sensor_MPU6050' %}
+static void handle_mpu6050_alert(void);
+{% endif %}
+{% endfor %}
+{% endif %}
+
+void EventMgr_Init(void)
+{
+    /*
+     * Queue creation is unchecked by FreeRTOS when configASSERT is disabled,
+     * and a NULL queue is then dereferenced from interrupt context
+     * (xQueueSendFromISR in stm32g0xx_it.c), which corrupts the heap rather
+     * than failing cleanly.  Treat an allocation failure as fatal.
+     */
+    /* 测试模式和真实模式都创建队列（mock 的 xQueueCreate 会返回非空） */
+    event_queue = xQueueCreate(100, sizeof(event_t));
+    if (event_queue == NULL) {
+        hw2c_fault_trap(HW2C_FAULT_RTOS_OBJECT);
+    }
+{% if has_btn_task or has_btn_component %}
+    btn_queue = xQueueCreate(16, sizeof(event_t));
+    if (btn_queue == NULL) {
+        hw2c_fault_trap(HW2C_FAULT_RTOS_OBJECT);
+    }
+{% endif %}
+}
+
+void EventMgr_Task(void *pvParameters)
+{
+    event_t evt;
+    while(1) {
+        if( xQueueReceive(event_queue, &evt, portMAX_DELAY) == pdTRUE ) {
+            /* 故障瞬间要知道"当时在派发哪个事件"（FR-15.7）：事件 id 放进
+             * detail，于是"哪个事件的处理逻辑跑飞了"不用猜。 */
+            hw2c_diag_enter("event", (uint32_t)evt.id);
+#ifndef TEST
+{% if has_behavior %}
+{% if has_log %}
+            log_debug("EventMgr: dispatching event #%d", (int)evt.id);
+{% endif %}
+            if (evt.id == EVENT_RTC_TICK) {
+                /* RTC timers are now ISR-driven (rtc_fire_expired called
+                 * directly from WakeUp/Alarm callbacks). EVENT_RTC_TICK
+                 * preserved for external consumers if needed. */
+            }
+            statemachine_process(&evt);
+{% if has_log %}
+{% for pe in periodic_events %}
+            if (evt.id == EVENT_{{ pe.event }}) {
+{% for action in pe.actions %}
+{% if action.startswith('log ') %}
+                log_info("{{ action[4:].strip().strip('\"') }}");
+{% elif action == 'telemetry_snapshot' %}
+                telemetry_log_snapshot();
+{% elif action == 'power_status' %}
+                power_mgr_log_status();
+{% endif %}
+{% endfor %}
+            }
+{% endfor %}
+{% endif %}
+{% else %}
+            switch(evt.id) {
+                case EVENT_MINUTE_TICK:
+                    handle_minute_tick();
+                    break;
+                case EVENT_HOUR_TICK:
+                    handle_hour_tick();
+                    break;
+                case EVENT_BUTTON_PRESS:
+                    handle_button_press();
+                    break;
+                case EVENT_BUTTON_RELEASE:
+                    handle_button_release();
+                    break;
+{% for p in peripherals %}
+{% if p.type == 'I2C_Sensor_MPU6050' %}
+                case EVENT_MPU6050_ALERT:
+                    handle_mpu6050_alert();
+                    break;
+{% endif %}
+{% endfor %}
+                case EVENT_RTC_TICK:
+                    /* ISR-driven now; preserved for external consumers */
+                    break;
+                default:
+                    break;
+            }
+{% endif %}
+#else
+            /* 测试模式：仅标记事件已处理 */
+            (void)evt;
+#endif
+            hw2c_diag_leave();
+        }
+    }
+}
+
+{% if not has_behavior %}
+/* 经典事件处理器（测试环境不参与） */
+#ifndef TEST
+static void handle_minute_tick(void) {
+    static uint32_t min_count = 0;
+    if (++min_count >= 30) {
+        min_count = 0;
+        {% if has_led_task %}
+        if ({{ led_task_name }}_handle) xTaskNotify({{ led_task_name }}_handle, 0, eSetBits);
+        {% endif %}
+    }
+}
+static void handle_hour_tick(void) {}
+static void handle_button_press(void) {
+    {% if has_led_task %}
+    if ({{ led_task_name }}_handle) xTaskNotify({{ led_task_name }}_handle, 0, eSetBits);
+    {% elif has_led %}
+    HAL_GPIO_TogglePin(LED_GPIO_Port, LED_GPIO_Pin);
+    {% endif %}
+}
+static void handle_button_release(void) {
+    {% if has_led_task %}
+    if ({{ led_task_name }}_handle) xTaskNotify({{ led_task_name }}_handle, 0, eSetBits);
+    {% elif has_led %}
+    HAL_GPIO_TogglePin(LED_GPIO_Port, LED_GPIO_Pin);
+    {% endif %}
+}
+{% for p in peripherals %}
+{% if p.type == 'I2C_Sensor_MPU6050' %}
+static void handle_mpu6050_alert(void) {
+    {% if has_led_task %}
+    if ({{ led_task_name }}_handle) xTaskNotify({{ led_task_name }}_handle, 0, eSetBits);
+    {% endif %}
+}
+{% endif %}
+{% endfor %}
+#endif /* !TEST */
+{% endif %}

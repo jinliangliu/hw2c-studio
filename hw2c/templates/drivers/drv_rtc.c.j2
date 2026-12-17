@@ -1,0 +1,1031 @@
+{#
+    drv_rtc.c.j2 - RTC driver with sorted alarm queue
+    硬件：HAL_RTC_Init + Alarm A / WakeUp 1s 心跳
+    软件：按 deadline_sec 排序的定时器链表，Alarm A 精确匹配队首到期时间
+#}
+
+#ifdef TEST
+#include "mock_hal.h"
+#else
+#include "stm32g0xx_hal.h"
+#include "FreeRTOS.h"
+#include "task.h"
+#include "queue.h"
+{% if has_log %}
+#include "drv_log.h"
+{% endif %}
+#endif
+
+#include "drv_{{ peripheral.name }}.h"
+#include "event_mgr.h"
+#include "hw2c_fault.h"
+
+#ifdef TEST
+/* Test stubs - internal helpers are target-build only. */
+static void rtc_arm_alarm_a(void) { (void)0; }
+static uint32_t rtc_calc_next_cyclic(uint32_t period_sec, uint8_t mode)
+{
+    (void)mode;
+    return period_sec;
+}
+#endif
+
+/* ---------- private globals ---------- */
+RTC_HandleTypeDef hrtc;
+static bool      rtc_ready            = false;
+/* volatile: written from the WakeUp 1s ISR, read from task context.  Without
+ * it the compiler may cache the value in a register across a task loop, and
+ * any "did the tick advance?" style check silently stops working (see
+ * docs/reviews/code-review-2026-09-15-misra-c99.md P2-1).  A 32-bit aligned
+ * load/store is a single instruction on Cortex-M0+, so no critical section is
+ * needed for the counter itself. */
+volatile uint32_t rtc_uptime_sec       = 0;      /* monotonic, increment in WakeUp 1s ISR */
+static uint32_t  rtc_init_sec_of_day  = 0;      /* RTC sec-of-day when uptime was 0 */
+
+/* ---------- sorted timer list (ASC by deadline_sec) ---------- */
+typedef struct rtc_timer {
+    uint32_t            deadline_sec;   /* absolute uptime second              */
+    uint32_t            deadline_ms;    /* ONE_SHOT_MS: absolute uptime ms     */
+    uint32_t            period_sec;     /* meaning depends on mode (see .h)    */
+    uint8_t             mode;           /* ONE_SHOT / PERIODIC_*               */
+    rtc_timer_cb_t      callback;
+    void               *arg;
+    struct rtc_timer   *next;           /* sorted ASC by deadline_sec          */
+} rtc_timer_t;
+
+static rtc_timer_t *timer_head = NULL;
+static rtc_timer_t *ms_timer_head = NULL;   /* ONE_SHOT_MS, sorted by deadline_ms */
+extern QueueHandle_t event_queue;
+
+/* Monotonic uptime in milliseconds, derived from the LSE RTC sub-second
+ * counter (SSR).  Keeps counting through STOP since the RTC runs on LSE. */
+#ifndef TEST
+uint32_t rtc_get_uptime_ms(void)
+{
+    uint32_t ssr = RTC->SSR & 0x3FFFU;
+    uint32_t elapsed_ticks = 32767U - ssr;              /* ticks since last second */
+    uint32_t ms = (elapsed_ticks * 1000U) / 32768U;     /* PREDIV_S + 1 = 32768 */
+    /* Reading SSR/TR locks the higher-order calendar shadow registers on
+     * STM32G0 until DR is read — unlock so later TR reads stay current. */
+    (void)RTC->DR;
+    return rtc_uptime_sec * 1000U + ms;
+}
+
+/* Wall-clock milliseconds since midnight, read directly from the RTC
+ * calendar + SSR (no HAL_GetTick dependency).  The RTC keeps counting on
+ * LSE through SLEEP/STOP0/STOP1, so this stays monotonic across low-power
+ * wakeups and can be used to measure elapsed time while the MCU slept. */
+uint32_t rtc_get_time_ms(void)
+{
+    RTC_TimeTypeDef sTime = {0};
+    uint32_t ms;
+
+    /* Raw register read (SSR + TR); no WaitForSynchro needed here. */
+    HAL_RTC_GetTime(&hrtc, &sTime, RTC_FORMAT_BIN);
+    /* Unlock the calendar shadow registers (SSR/TR lock until DR is read). */
+    (void)RTC->DR;
+    ms = (({{ rtc_sync_prediv }} - (uint32_t)sTime.SubSeconds) * 1000U)
+         / ({{ rtc_sync_prediv }} + 1U);
+    return ((uint32_t)sTime.Hours * 3600U
+            + (uint32_t)sTime.Minutes * 60U
+            + (uint32_t)sTime.Seconds) * 1000U + ms;
+}
+#endif
+
+/* ---------- built-in callback stubs ---------- */
+/* Timer callbacks run from the RTC ISR (WakeUp/Alarm).  Events are only
+ * posted once the scheduler is running - the RTC interrupts are enabled
+ * during init, before vTaskStartScheduler(), and posting to a FreeRTOS
+ * queue before the scheduler starts is undefined. */
+static void rtc_timer_post_event(uint32_t evt_id)
+{
+    BaseType_t xHPW = pdFALSE;
+#ifndef TEST
+    if (xTaskGetSchedulerState() == taskSCHEDULER_NOT_STARTED) {
+        return;
+    }
+#endif
+    event_t evt = { .id = evt_id, .param = 0 };
+    xQueueSendFromISR(event_queue, &evt, &xHPW);
+    portYIELD_FROM_ISR(xHPW);
+}
+
+static void minute_timer_cb(void *arg) {
+    (void)arg;
+    rtc_timer_post_event(EVENT_MINUTE_TICK);
+}
+static void hour_timer_cb(void *arg) {
+    (void)arg;
+    rtc_timer_post_event(EVENT_HOUR_TICK);
+}
+{% for alarm in rtc_alarms %}
+static void alarm_{{ alarm.event | lower }}_cb(void *arg) {
+    (void)arg;
+    rtc_timer_post_event(EVENT_{{ alarm.event }});
+}
+{% endfor %}
+
+#ifndef TEST
+/* forward decls (definitions live in the hardware/ms-timer sections) */
+static void rtc_arm_alarm_b(void);
+
+/* ========================================================================
+ *  硬件实现区域
+ * ======================================================================== */
+
+/*
+ * Acknowledge every RTC interrupt flag at once.
+ *
+ * This part's flag register is read-only; a flag is cleared by writing 1
+ * to the matching bit of SCR (SCR itself is not write protected - the HAL
+ * IRQ handlers clear flags without touching WPR).
+ *
+ * Clearing only a subset is a boot-hang trap: while ANY enabled source is
+ * still flagged the RTC interrupt line stays asserted, so the handler is
+ * re-entered immediately and never returns to main().  Measured on target
+ * with the millisecond one-shot timers (they arm Alarm B, which can fire
+ * before the scheduler is up): SR = MISR = 0x02 (ALRBF) with SCR = 0, and
+ * the boot log stopped right after "statemachine_init() OK" - the CPU
+ * spent 100% of its time inside RTC_TAMP_IRQHandler and main() never
+ * reached vTaskStartScheduler().
+ */
+#define RTC_CLEAR_ALL_FLAGS_MASK   (RTC_SCR_CALRAF | RTC_SCR_CALRBF | \
+                                    RTC_SCR_CWUTF  | RTC_SCR_CTSF   | \
+                                    RTC_SCR_CTSOVF | RTC_SCR_CITSF)
+
+static void rtc_clear_all_flags(void)
+{
+    __HAL_RTC_CLEAR_FLAG(&hrtc, RTC_CLEAR_ALL_FLAGS_MASK);
+}
+
+static void Error_Handler(void)
+{
+    /*
+     * The RTC is this firmware's only monotonic time base: if it cannot be
+     * configured, every control period, timeout and telemetry interval is
+     * meaningless.  De-energise the outputs and reset instead of spinning
+     * with live PWM outputs (see hw2c_fault.h).
+     */
+    hw2c_fault_trap(HW2C_FAULT_PERIPH_INIT);
+}
+
+/*
+ * ARM Alarm A to match timer_head->deadline_sec (or disable if queue empty).
+ * Converts uptime deadline back to RTC calendar time for HAL programming.
+ */
+static void rtc_arm_alarm_a(void)
+{
+    if (!timer_head || !rtc_ready) {
+        HAL_RTC_DeactivateAlarm(&hrtc, RTC_ALARM_A);
+        return;
+    }
+
+    uint32_t abs_sec = (rtc_init_sec_of_day + timer_head->deadline_sec) % 86400;
+    uint8_t  hh = (uint8_t)(abs_sec / 3600);
+    uint8_t  mm = (uint8_t)((abs_sec % 3600) / 60);
+    uint8_t  ss = (uint8_t)(abs_sec % 60);
+
+    RTC_AlarmTypeDef sAlarm = {0};
+    sAlarm.AlarmTime.Hours          = hh;
+    sAlarm.AlarmTime.Minutes        = mm;
+    sAlarm.AlarmTime.Seconds        = ss;
+    sAlarm.AlarmTime.SubSeconds     = 0;
+    sAlarm.AlarmTime.DayLightSaving = RTC_DAYLIGHTSAVING_NONE;
+    sAlarm.AlarmTime.StoreOperation = RTC_STOREOPERATION_RESET;
+    sAlarm.AlarmMask                = RTC_ALARMMASK_DATEWEEKDAY;
+    sAlarm.AlarmSubSecondMask       = RTC_ALARMSUBSECONDMASK_ALL;
+    sAlarm.AlarmDateWeekDaySel      = RTC_ALARMDATEWEEKDAYSEL_DATE;
+    sAlarm.AlarmDateWeekDay         = 1;
+    sAlarm.Alarm                    = RTC_ALARM_A;
+
+    HAL_RTC_SetAlarm_IT(&hrtc, &sAlarm, RTC_FORMAT_BIN);
+}
+
+/*
+ * Calculate next deadline for PERIODIC_MINUTE / HOUR / DAY.
+ * Aligns to the next calendar boundary matching the target pattern.
+ * Returns deadline in uptime seconds.
+ */
+static uint32_t rtc_calc_next_cyclic(uint32_t period_sec, uint8_t mode)
+{
+    uint32_t now_sod     = (rtc_init_sec_of_day + rtc_uptime_sec) % 86400;
+    uint32_t today_start = (rtc_init_sec_of_day + rtc_uptime_sec) - now_sod;
+    uint32_t target;
+
+    switch (mode) {
+    case RTC_TIMER_MODE_ONE_SHOT:
+    case RTC_TIMER_MODE_PERIODIC_SEC:
+        /* cyclic modes that don't align to calendar boundaries
+         * are handled by simply adding period_sec to deadline_sec */
+        return rtc_uptime_sec + period_sec;
+
+    case RTC_TIMER_MODE_PERIODIC_MINUTE: {
+        /* period_sec = target second (0-59) */
+        uint8_t  ts = (uint8_t)period_sec;
+        uint32_t minute_bound = now_sod - (now_sod % 60);
+        target = minute_bound + ts;
+        if (target <= now_sod) target += 60;
+        if (target >= 86400) target -= 86400;
+        break;
+    }
+    case RTC_TIMER_MODE_PERIODIC_HOUR: {
+        /* period_sec = target minute * 60 + target second */
+        uint8_t  tm = (uint8_t)(period_sec / 60);
+        uint8_t  ts = (uint8_t)(period_sec % 60);
+        uint32_t hour_bound = now_sod - (now_sod % 3600);
+        target = hour_bound + tm * 60 + ts;
+        if (target <= now_sod) target += 3600;
+        if (target >= 86400) target -= 86400;
+        break;
+    }
+    case RTC_TIMER_MODE_PERIODIC_DAY: {
+        /* period_sec = target_h*3600 + target_m*60 + target_s */
+        uint8_t  th = (uint8_t)(period_sec / 3600);
+        uint8_t  tm = (uint8_t)((period_sec % 3600) / 60);
+        uint8_t  ts = (uint8_t)(period_sec % 60);
+        target = th * 3600 + tm * 60 + ts;
+        if (target <= now_sod) target += 86400;
+        break;
+    }
+    default:
+        return 0;
+    }
+
+    /* target is an absolute sec-of-day; convert to uptime deadline */
+    return (uint32_t)((int32_t)(today_start + target) - (int32_t)rtc_init_sec_of_day);
+}
+
+/* ---------- ISR: fire all expired timers, re-arm Alarm A ---------- */
+static void rtc_fire_expired(void)
+{
+    while (timer_head && timer_head->deadline_sec <= rtc_uptime_sec) {
+        rtc_timer_t *t = timer_head;
+        timer_head = t->next;   /* unlink before callback (may re-insert) */
+
+        if (t->callback) t->callback(t->arg);
+
+        switch (t->mode) {
+        case RTC_TIMER_MODE_ONE_SHOT:
+            vPortFree(t);
+            break;
+        case RTC_TIMER_MODE_PERIODIC_SEC:
+            t->deadline_sec += t->period_sec;
+            t->next = NULL;
+            /* re-insert sorted */
+            goto reinsert;
+        case RTC_TIMER_MODE_PERIODIC_MINUTE:
+        case RTC_TIMER_MODE_PERIODIC_HOUR:
+        case RTC_TIMER_MODE_PERIODIC_DAY:
+            t->deadline_sec = rtc_calc_next_cyclic(t->period_sec, t->mode);
+            t->next = NULL;
+            /* re-insert sorted */
+            goto reinsert;
+        default:
+            vPortFree(t);
+            break;
+        }
+        continue;  /* t freed, skip re-insert */
+
+    reinsert:
+        {
+            /* insert t back into sorted list */
+            if (!timer_head || t->deadline_sec <= timer_head->deadline_sec) {
+                t->next = timer_head;
+                timer_head = t;
+            } else {
+                rtc_timer_t *p = timer_head;
+                while (p->next && p->next->deadline_sec < t->deadline_sec)
+                    p = p->next;
+                t->next = p->next;
+                p->next = t;
+            }
+        }
+    }
+    rtc_arm_alarm_a();
+}
+
+/* ========================================================================
+ *  MSP init + RTC_Init
+ * ======================================================================== */
+
+void HAL_RTC_MspInit(RTC_HandleTypeDef* hrtc)
+{
+    if (hrtc->Instance == RTC) {
+        __HAL_RCC_PWR_CLK_ENABLE();
+        HAL_PWR_EnableBkUpAccess();
+
+        /*
+         * Force LSE to crystal mode. LSEBYP lives in the backup domain and
+         * survives system resets; HAL's RCC_LSE_ON only sets LSEON and does
+         * NOT clear a stale LSEBYP. With bypass set and no external clock on
+         * OSC32_IN, the RTC runs off an undefined input and the calendar
+         * drifts (observed 1.0x..1.7x wall-clock rate). Restart LSE cleanly.
+         */
+        CLEAR_BIT(RCC->BDCR, RCC_BDCR_LSEON | RCC_BDCR_LSEBYP);
+        for (volatile uint32_t i = 0; i < 2000U; i++) { /* let LSE stop */ }
+
+        RCC_PeriphCLKInitTypeDef PeriphClkInit = {0};
+        PeriphClkInit.PeriphClockSelection = RCC_PERIPHCLK_RTC;
+
+        {% if peripheral._clock_source == 'LSE' %}
+        __HAL_RCC_LSI_ENABLE();
+        while (!__HAL_RCC_GET_FLAG(RCC_FLAG_LSIRDY)) {}
+
+        {
+            RCC_OscInitTypeDef RCC_OscInitStruct = {0};
+            RCC_OscInitStruct.OscillatorType = RCC_OSCILLATORTYPE_LSE;
+            RCC_OscInitStruct.LSEState = RCC_LSE_ON;
+
+            if (HAL_RCC_OscConfig(&RCC_OscInitStruct) == HAL_OK) {
+                PeriphClkInit.RTCClockSelection = RCC_RTCCLKSOURCE_LSE;
+                log_info("RTC clock source: LSE (32.768kHz)");
+            } else {
+                log_warn("LSE startup failed, falling back to LSI");
+                RCC_OscInitStruct.LSEState = RCC_LSE_OFF;
+                HAL_RCC_OscConfig(&RCC_OscInitStruct);
+                PeriphClkInit.RTCClockSelection = RCC_RTCCLKSOURCE_LSI;
+            }
+        }
+        {% else %}
+        __HAL_RCC_LSI_ENABLE();
+        while (!__HAL_RCC_GET_FLAG(RCC_FLAG_LSIRDY));
+        PeriphClkInit.RTCClockSelection = RCC_RTCCLKSOURCE_LSI;
+        {% endif %}
+
+        if (HAL_RCCEx_PeriphCLKConfig(&PeriphClkInit) != HAL_OK) {
+            Error_Handler();
+        }
+
+        __HAL_RCC_RTC_ENABLE();
+        __HAL_RCC_RTCAPB_CLK_ENABLE();
+    }
+}
+
+/* WakeUp Timer: fixed 1-second period (ck_spre = 1 Hz) */
+static void RTC_WakeUp_Config(void)
+{
+    /*
+     * CK_SPRE = 1 Hz. Use the 16-bit ck_spre mode (WUCKSEL = 100): with
+     * WUT = 0 the period is (0 + 1) * 1 s = 1 second.
+     *
+     * Do NOT use RTC_WAKEUPCLOCK_CK_SPRE_17BITS (WUCKSEL = 110) here:
+     * on STM32G0 that encoding adds 2^16 to the WUT reload value, turning
+     * a "1 s" heartbeat into (65536 + 1) s ≈ 18.2 hours with WUT = 0.
+     */
+    HAL_RTCEx_SetWakeUpTimer_IT(&hrtc, 0, RTC_WAKEUPCLOCK_CK_SPRE_16BITS);
+}
+
+void RTC_Init(void)
+{
+    hrtc.Instance = RTC;
+    hrtc.Init.HourFormat    = RTC_HOURFORMAT_24;
+    hrtc.Init.AsynchPrediv  = {{ rtc_async_prediv }};
+    hrtc.Init.SynchPrediv   = {{ rtc_sync_prediv }};
+    hrtc.Init.OutPut        = RTC_OUTPUT_DISABLE;
+    hrtc.Init.OutPutRemap   = RTC_OUTPUT_REMAP_NONE;
+    hrtc.Init.OutPutPolarity= RTC_OUTPUT_POLARITY_HIGH;
+    hrtc.Init.OutPutType    = RTC_OUTPUT_TYPE_OPENDRAIN;
+    hrtc.Init.OutPutPullUp  = RTC_OUTPUT_PULLUP_NONE;
+
+    if (HAL_RTC_Init(&hrtc) != HAL_OK) {
+        Error_Handler();
+    }
+
+    /* force prescaler write (HAL skips when backup domain INITS=1) */
+    __HAL_RTC_WRITEPROTECTION_DISABLE(&hrtc);
+    if (RTC_EnterInitMode(&hrtc) == HAL_OK) {
+        hrtc.Instance->PRER  = (uint32_t){{ rtc_sync_prediv }};
+        hrtc.Instance->PRER |= (uint32_t)({{ rtc_async_prediv }} << RTC_PRER_PREDIV_A_Pos);
+        RTC_ExitInitMode(&hrtc);
+    }
+    __HAL_RTC_WRITEPROTECTION_ENABLE(&hrtc);
+
+    /*
+     * Clear every stale flag left in the backup domain by a previous run.
+     * They survive a system reset, so a partial clear can leave an
+     * unwanted source asserted for the whole boot (see
+     * rtc_clear_all_flags()).
+     */
+    rtc_clear_all_flags();
+
+{% if rtc_init_time %}
+    /* set initial RTC calendar time */
+    {
+        RTC_TimeTypeDef sTime = {0};
+        RTC_DateTypeDef sDate = {0};
+        sTime.Hours   = {{ rtc_init_time.hour }};
+        sTime.Minutes = {{ rtc_init_time.min }};
+        sTime.Seconds = {{ rtc_init_time.sec }};
+        sDate.Year    = {{ rtc_init_time.year }};
+        sDate.Month   = {{ rtc_init_time.month }};
+        sDate.Date    = {{ rtc_init_time.day }};
+        HAL_RTC_SetTime(&hrtc, &sTime, RTC_FORMAT_BIN);
+        HAL_RTC_SetDate(&hrtc, &sDate, RTC_FORMAT_BIN);
+
+        rtc_init_sec_of_day = {{ rtc_init_time.hour }} * 3600
+                            + {{ rtc_init_time.min }} * 60
+                            + {{ rtc_init_time.sec }};
+    }
+{% endif %}
+
+    /*
+     * Disarm leftover backup-domain wakeup/alarm state BEFORE enabling
+     * the RTC interrupt.  The backup domain survives system resets, so a
+     * stale flag, a still-enabled channel interrupt, or an alarm whose
+     * deadline already passed would make the priority-0 RTC ISR fire
+     * during boot, before the scheduler is up, and preempt critical init.
+     * Every channel disabled here is re-armed further down as the
+     * 1-second heartbeat and the software timers are created.
+     */
+    __HAL_RTC_WRITEPROTECTION_DISABLE(&hrtc);
+    HAL_RTCEx_DeactivateWakeUpTimer(&hrtc);
+    HAL_RTC_DeactivateAlarm(&hrtc, RTC_ALARM_A);
+    HAL_RTC_DeactivateAlarm(&hrtc, RTC_ALARM_B);
+    __HAL_RTC_ALARM_DISABLE_IT(&hrtc, RTC_IT_ALRA | RTC_IT_ALRB);
+    __HAL_RTC_WAKEUPTIMER_DISABLE_IT(&hrtc, RTC_IT_WUT);
+    rtc_clear_all_flags();
+    __HAL_RTC_WRITEPROTECTION_ENABLE(&hrtc);
+    NVIC_ClearPendingIRQ(RTC_TAMP_IRQn);
+
+    /* Fixed 1-second wakeup heartbeat.  Must be (re)armed AFTER the
+     * disarm step above: DeactivateWakeUpTimer clears WUTE, so calling
+     * RTC_WakeUp_Config() before it would leave the heartbeat disabled
+     * and rtc_uptime_sec stuck at 0 (no RTC periodic timers fire). */
+    RTC_WakeUp_Config();
+
+    /* RTC must be the top-priority interrupt so the wakeup timer can
+     * wake the core from STOP mode and preempt everything else.
+     * configLIBRARY_MAX_SYSCALL_INTERRUPT_PRIORITY is set to 0 to match
+     * (on Cortex-M0+ the port masks ALL interrupts via PRIMASK during
+     * critical sections, so the priority-0 RTC ISR may use FreeRTOS
+     * fromISR() APIs safely). */
+    HAL_NVIC_SetPriority(RTC_TAMP_IRQn, 0, 0);
+    HAL_NVIC_EnableIRQ(RTC_TAMP_IRQn);
+
+    /* create built-in periodic timers */
+    rtc_timer_handle_t t_min  = RTC_TimerCreate(0, RTC_TIMER_MODE_PERIODIC_MINUTE, minute_timer_cb, NULL);
+    rtc_timer_handle_t t_hour = RTC_TimerCreate(0, RTC_TIMER_MODE_PERIODIC_HOUR,  hour_timer_cb, NULL);
+    RTC_TimerStart(t_min);
+    RTC_TimerStart(t_hour);
+{% for alarm in rtc_alarms %}
+    {
+        rtc_timer_handle_t t_{{ alarm.event | lower }};
+{% if alarm.type == 'periodic_minute' %}
+        t_{{ alarm.event | lower }} =
+            RTC_TimerCreate({{ alarm.period_ms }} / 1000, RTC_TIMER_MODE_PERIODIC_MINUTE,
+                            alarm_{{ alarm.event | lower }}_cb, NULL);
+{% elif alarm.type == 'periodic_hour' %}
+        t_{{ alarm.event | lower }} =
+            RTC_TimerCreate({{ alarm.period_ms }} / 1000, RTC_TIMER_MODE_PERIODIC_HOUR,
+                            alarm_{{ alarm.event | lower }}_cb, NULL);
+{% elif alarm.type == 'one_shot' %}
+        t_{{ alarm.event | lower }} =
+            RTC_TimerCreate({{ alarm.period_ms }} / 1000, RTC_TIMER_MODE_ONE_SHOT,
+                            alarm_{{ alarm.event | lower }}_cb, NULL);
+{% elif alarm.type == 'one_shot_ms' %}
+        t_{{ alarm.event | lower }} =
+            RTC_TimerCreateMs({{ alarm.period_ms }},
+                              alarm_{{ alarm.event | lower }}_cb, NULL);
+{% else %}
+        t_{{ alarm.event | lower }} =
+            RTC_TimerCreate({{ alarm.period_ms }} / 1000, RTC_TIMER_MODE_PERIODIC_SEC,
+                            alarm_{{ alarm.event | lower }}_cb, NULL);
+{% endif %}
+        RTC_TimerStart(t_{{ alarm.event | lower }});
+    }
+{% endfor %}
+
+    rtc_ready = true;
+
+    /* Timers were inserted while rtc_ready was still false, so
+     * rtc_arm_alarm_a() bailed out during RTC_TimerStart.  Re-arm Alarm A
+     * now that the RTC is ready, otherwise no Alarm A deadline is set and
+     * periodic alarms (SECONDS_30, ...) never fire. */
+    rtc_arm_alarm_a();
+}
+
+void RTC_Start(void) {}
+
+/* ========================================================================
+ *  ISR callbacks
+ * ======================================================================== */
+
+/* 1-second heartbeat: increment uptime, fire expired, re-arm Alarm A */
+void HAL_RTCEx_WakeUpTimerEventCallback(RTC_HandleTypeDef *hrtc)
+{
+    (void)hrtc;
+    BaseType_t xHigherPriorityTaskWoken = pdFALSE;
+
+    rtc_uptime_sec++;
+    rtc_fire_expired();
+
+    portYIELD_FROM_ISR(xHigherPriorityTaskWoken);
+}
+
+/* Alarm A fires at exact head->deadline */
+void HAL_RTCEx_AlarmAEventCallback(RTC_HandleTypeDef *hrtc)
+{
+    (void)hrtc;
+    BaseType_t xHigherPriorityTaskWoken = pdFALSE;
+
+    rtc_uptime_sec = (timer_head && timer_head->deadline_sec > rtc_uptime_sec)
+                     ? timer_head->deadline_sec
+                     : rtc_uptime_sec;
+    rtc_fire_expired();
+
+    portYIELD_FROM_ISR(xHigherPriorityTaskWoken);
+}
+
+void RTC_TAMP_IRQHandler(void)
+{
+#ifndef TEST
+    /*
+     * Before the scheduler starts, FreeRTOS APIs must not be touched:
+     * acknowledge the interrupt and return so a wakeup/alarm that fires
+     * during boot init cannot preempt it.
+     *
+     * ALL flags must be cleared, not just the wakeup/alarm A pair.  The
+     * flag register is read-only, so a flag that is left set keeps the
+     * RTC interrupt line asserted; the handler is then re-entered the
+     * instant it returns and main() never reaches vTaskStartScheduler().
+     * The millisecond one-shot timers arm Alarm B, which fires well
+     * inside this window (they are created during RTC_Init(), and
+     * component/CLI/telemetry init still takes hundreds of ms), so
+     * leaving ALRBF unacknowledged used to wedge the boot on target.
+     */
+    if (xTaskGetSchedulerState() == taskSCHEDULER_NOT_STARTED) {
+        __HAL_RTC_WRITEPROTECTION_DISABLE(&hrtc);
+        rtc_clear_all_flags();
+        __HAL_RTC_WRITEPROTECTION_ENABLE(&hrtc);
+        return;
+    }
+#endif
+    HAL_RTCEx_WakeUpTimerIRQHandler(&hrtc);
+    HAL_RTC_AlarmIRQHandler(&hrtc);
+}
+
+void RTC_SetWakeUpCounter(uint32_t wake_up_counter)
+{
+    CLEAR_BIT(RTC->CR, RTC_CR_WUTE);
+    WRITE_REG(RTC->WUTR, wake_up_counter);
+    SET_BIT(RTC->CR, RTC_CR_WUTE);
+}
+
+void RTC_RestoreTickConfig(void)
+{
+    RTC_WakeUp_Config();
+}
+
+#else
+/* ========== 测试环境空桩 ========== */
+void RTC_Init(void) {
+    hrtc.Instance = (RTC_TypeDef *)0;
+    HAL_RTC_Init(&hrtc);
+}
+void RTC_Start(void) {}
+void RTC_TAMP_IRQHandler(void) {}
+void RTC_SetWakeUpCounter(uint32_t w) { (void)w; }
+void RTC_RestoreTickConfig(void) {}
+#endif
+
+/* ========================================================================
+ *  软件定时器 API（测试和非测试共享）
+ * ======================================================================== */
+
+/*
+ * Insert timer into sorted list by deadline_sec (ASC).
+ * Re-arms Alarm A afterward.
+ */
+#ifndef TEST
+static void timer_insert_sorted(rtc_timer_t *t)
+{
+    taskENTER_CRITICAL();
+    t->next = NULL;
+
+    if (!timer_head || t->deadline_sec <= timer_head->deadline_sec) {
+        t->next = timer_head;
+        timer_head = t;
+    } else {
+        rtc_timer_t *p = timer_head;
+        while (p->next && p->next->deadline_sec < t->deadline_sec)
+            p = p->next;
+        t->next = p->next;
+        p->next = t;
+    }
+
+    rtc_arm_alarm_a();
+    taskEXIT_CRITICAL();
+}
+#else
+static void timer_insert_sorted(rtc_timer_t *t)
+{
+    t->next = NULL;
+    if (!timer_head || t->deadline_sec <= timer_head->deadline_sec) {
+        t->next = timer_head;
+        timer_head = t;
+    } else {
+        rtc_timer_t *p = timer_head;
+        while (p->next && p->next->deadline_sec < t->deadline_sec)
+            p = p->next;
+        t->next = p->next;
+        p->next = t;
+    }
+}
+#endif
+
+/* ---------- public timer API ---------- */
+
+#ifndef TEST
+rtc_timer_handle_t RTC_TimerCreate(uint32_t period_sec, uint8_t mode,
+                                    rtc_timer_cb_t callback, void *arg)
+{
+    rtc_timer_t *t =
+#ifndef TEST
+        pvPortMalloc(sizeof(rtc_timer_t));
+#else
+        NULL;  /* test uses pool below */
+#endif
+    if (!t) return NULL;
+
+    t->period_sec = period_sec;
+    t->mode       = mode;
+    t->callback   = callback;
+    t->arg        = arg;
+    t->next       = NULL;
+
+    /* compute initial deadline based on mode */
+    switch (mode) {
+    case RTC_TIMER_MODE_ONE_SHOT:
+    case RTC_TIMER_MODE_PERIODIC_SEC:
+        t->deadline_sec = rtc_uptime_sec + period_sec;
+        break;
+    case RTC_TIMER_MODE_PERIODIC_MINUTE:
+    case RTC_TIMER_MODE_PERIODIC_HOUR:
+    case RTC_TIMER_MODE_PERIODIC_DAY:
+        t->deadline_sec = rtc_calc_next_cyclic(period_sec, mode);
+        break;
+    default:
+        break;
+    }
+
+    timer_insert_sorted(t);
+    return (rtc_timer_handle_t)t;
+}
+#endif
+
+void RTC_TimerStart(rtc_timer_handle_t handle)
+{
+    rtc_timer_t *t = (rtc_timer_t *)handle;
+    if (t->mode == RTC_TIMER_MODE_ONE_SHOT_MS) {
+        /* ms timers live in ms_timer_head and are armed at creation via
+         * rtc_arm_alarm_b(); nothing to do here. */
+        return;
+    }
+    /* remove from list first, recalc deadline, re-insert sorted */
+#ifndef TEST
+    taskENTER_CRITICAL();
+#endif
+    if (timer_head == t) {
+        timer_head = t->next;
+    } else {
+        rtc_timer_t *p = timer_head;
+        while (p && p->next != t) p = p->next;
+        if (p) p->next = t->next;
+    }
+#ifndef TEST
+    taskEXIT_CRITICAL();
+#endif
+
+    switch (t->mode) {
+    case RTC_TIMER_MODE_ONE_SHOT:
+    case RTC_TIMER_MODE_PERIODIC_SEC:
+        t->deadline_sec = rtc_uptime_sec + t->period_sec;
+        break;
+    default:
+        t->deadline_sec = rtc_calc_next_cyclic(t->period_sec, t->mode);
+        break;
+    }
+
+    timer_insert_sorted(t);
+}
+
+void RTC_TimerStop(rtc_timer_handle_t handle)
+{
+    rtc_timer_t *t = (rtc_timer_t *)handle;
+#ifndef TEST
+    taskENTER_CRITICAL();
+    t->deadline_sec = 0xFFFFFFFF;  /* push to end, effectively disabled */
+    /* re-sort: remove and reinsert at tail */
+    if (timer_head == t) {
+        timer_head = t->next;
+    } else {
+        rtc_timer_t *p = timer_head;
+        while (p && p->next != t) p = p->next;
+        if (p) p->next = t->next;
+    }
+    t->next = NULL;
+    rtc_arm_alarm_a();
+    taskEXIT_CRITICAL();
+#else
+    t->deadline_sec = 0xFFFFFFFF;
+#endif
+}
+
+void RTC_TimerDelete(rtc_timer_handle_t handle)
+{
+    rtc_timer_t *t = (rtc_timer_t *)handle;
+#ifndef TEST
+    taskENTER_CRITICAL();
+#endif
+    if (timer_head == t) {
+        timer_head = t->next;
+    } else {
+        rtc_timer_t *p = timer_head;
+        while (p && p->next != t) p = p->next;
+        if (p) p->next = t->next;
+    }
+#ifndef TEST
+    rtc_arm_alarm_a();
+    taskEXIT_CRITICAL();
+    vPortFree(t);
+#else
+    (void)t;
+#endif
+}
+
+/* backward compat: no-op, timers are ISR-driven now */
+void RTC_ProcessTimers(void) {}
+
+/* ========================================================================
+ *  RTC calendar time read/write
+ * ======================================================================== */
+
+void RTC_GetTime(rtc_time_t *time)
+{
+    if (!rtc_ready) {
+        time->sec   = 0; time->min  = 0; time->hour = 0;
+        time->day   = 0; time->month= 0; time->year = 0;
+        time->ssr   = 0;
+        return;
+    }
+
+    RTC_TimeTypeDef sTime = {0};
+    RTC_DateTypeDef sDate = {0};
+
+    HAL_RTC_WaitForSynchro(&hrtc);
+    HAL_RTC_GetTime(&hrtc, &sTime, RTC_FORMAT_BIN);
+    HAL_RTC_GetDate(&hrtc, &sDate, RTC_FORMAT_BIN);
+
+    time->sec   = sTime.Seconds;
+    time->min   = sTime.Minutes;
+    time->hour  = sTime.Hours;
+    time->day   = sDate.Date;
+    time->month = sDate.Month;
+    time->year  = sDate.Year;
+    time->ssr   = (uint16_t)sTime.SubSeconds;
+}
+
+void RTC_SetTime(rtc_time_t *time)
+{
+    RTC_TimeTypeDef sTime = {0};
+    RTC_DateTypeDef sDate = {0};
+    sTime.Seconds = time->sec;
+    sTime.Minutes = time->min;
+    sTime.Hours   = time->hour;
+    sDate.Date    = time->day;
+    sDate.Month   = time->month;
+    sDate.Year    = time->year;
+    HAL_RTC_SetTime(&hrtc, &sTime, RTC_FORMAT_BIN);
+    HAL_RTC_SetDate(&hrtc, &sDate, RTC_FORMAT_BIN);
+
+#ifndef TEST
+    /* Capture old ms epoch before uptime is reset (for ms-timer rebase) */
+    uint32_t old_uptime_ms = rtc_get_uptime_ms();
+#endif
+
+    /* keep uptime consistent with new calendar time */
+    rtc_init_sec_of_day = time->hour * 3600 + time->min * 60 + time->sec;
+    rtc_uptime_sec = 0;
+
+    /*
+     * Rebuild the second-granularity timer list against the new epoch.
+     * Deadlines must be recomputed AND the list re-sorted: updating
+     * deadlines in place leaves entries buried behind later deadlines,
+     * so they would never be reached by rtc_fire_expired().
+     */
+#ifndef TEST
+    taskENTER_CRITICAL();
+#endif
+    {
+        rtc_timer_t *t = timer_head;
+        timer_head = NULL;
+        while (t) {
+            rtc_timer_t *next = t->next;
+            switch (t->mode) {
+            case RTC_TIMER_MODE_ONE_SHOT:
+            case RTC_TIMER_MODE_PERIODIC_SEC:
+                t->deadline_sec = t->period_sec;  /* now + period */
+                break;
+            default:
+                t->deadline_sec = rtc_calc_next_cyclic(t->period_sec, t->mode);
+                break;
+            }
+            t->next = NULL;
+            /* sorted insert (ASC by deadline_sec) */
+            if (!timer_head || t->deadline_sec <= timer_head->deadline_sec) {
+                t->next = timer_head;
+                timer_head = t;
+            } else {
+                rtc_timer_t *p = timer_head;
+                while (p->next && p->next->deadline_sec < t->deadline_sec)
+                    p = p->next;
+                t->next = p->next;
+                p->next = t;
+            }
+            t = next;
+        }
+        rtc_arm_alarm_a();
+    }
+#ifndef TEST
+    taskEXIT_CRITICAL();
+#endif
+
+#ifndef TEST
+    /* Rebase ms one-shot timers: keep each timer's remaining delay. */
+    {
+        rtc_timer_t *mt = ms_timer_head;
+        while (mt) {
+            mt->deadline_ms = (mt->deadline_ms > old_uptime_ms)
+                              ? (mt->deadline_ms - old_uptime_ms)
+                              : 0U;
+            mt = mt->next;
+        }
+        rtc_arm_alarm_b();
+    }
+#endif
+}
+
+void RTC_AdjustDrift(int16_t ppm)
+{
+    HAL_RTCEx_SetSmoothCalib(&hrtc,
+                            RTC_SMOOTHCALIB_PERIOD_32SEC,
+                            RTC_SMOOTHCALIB_PLUSPULSES_RESET,
+                            (uint32_t)ppm);
+}
+
+/* ========================================================================
+ *  Millisecond one-shot timers (RTC sub-second / Alarm B)
+ * ======================================================================== */
+#ifndef TEST
+static void ms_timer_insert(rtc_timer_t *t)
+{
+    taskENTER_CRITICAL();
+    t->next = NULL;
+    if (!ms_timer_head || t->deadline_ms <= ms_timer_head->deadline_ms) {
+        t->next = ms_timer_head;
+        ms_timer_head = t;
+    } else {
+        rtc_timer_t *p = ms_timer_head;
+        while (p->next && p->next->deadline_ms < t->deadline_ms)
+            p = p->next;
+        t->next = p->next;
+        p->next = t;
+    }
+    taskEXIT_CRITICAL();
+}
+
+/* Program Alarm B with the earliest ms timer's sub-second target. */
+static void rtc_arm_alarm_b(void)
+{
+    RTC_AlarmTypeDef sAlarm = {0};
+    uint32_t target_ms, target_sod, ms_in_sec, ssr;
+
+    if (!ms_timer_head) {
+        HAL_RTC_DeactivateAlarm(&hrtc, RTC_ALARM_B);
+        return;
+    }
+    target_ms   = ms_timer_head->deadline_ms;
+    target_sod  = (rtc_init_sec_of_day + target_ms / 1000U) % 86400U;
+    ms_in_sec   = target_ms % 1000U;
+    /* SSR counts down from 32767; target sub-second value for ms_in_sec */
+    ssr = 32767U - (ms_in_sec * 32767U) / 1000U;
+
+    sAlarm.AlarmTime.Hours          = (target_sod / 3600U) % 24U;
+    sAlarm.AlarmTime.Minutes        = (target_sod / 60U) % 60U;
+    sAlarm.AlarmTime.Seconds        = target_sod % 60U;
+    sAlarm.AlarmTime.SubSeconds     = ssr;
+    sAlarm.AlarmTime.DayLightSaving = RTC_DAYLIGHTSAVING_NONE;
+    sAlarm.AlarmTime.StoreOperation = RTC_STOREOPERATION_RESET;
+    /* Mask off the low 7 SSR bits (~1.9 ms granularity) for robustness */
+    sAlarm.AlarmSubSecondMask       = RTC_ALARMSUBSECONDMASK_SS14_7;
+    sAlarm.AlarmMask                = RTC_ALARMMASK_DATEWEEKDAY;
+    sAlarm.AlarmDateWeekDaySel      = RTC_ALARMDATEWEEKDAYSEL_DATE;
+    sAlarm.AlarmDateWeekDay         = 1;
+    sAlarm.Alarm                    = RTC_ALARM_B;
+    HAL_RTC_SetAlarm_IT(&hrtc, &sAlarm, RTC_FORMAT_BIN);
+}
+
+rtc_timer_handle_t RTC_TimerCreateMs(uint32_t delay_ms,
+                                     rtc_timer_cb_t callback, void *arg)
+{
+    rtc_timer_t *t = pvPortMalloc(sizeof(rtc_timer_t));
+    if (!t) return NULL;
+    t->period_sec   = 0;
+    t->mode         = RTC_TIMER_MODE_ONE_SHOT_MS;
+    t->callback     = callback;
+    t->arg          = arg;
+    t->next         = NULL;
+    t->deadline_ms  = rtc_get_uptime_ms() + delay_ms;
+    ms_timer_insert(t);
+    rtc_arm_alarm_b();
+    return (rtc_timer_handle_t)t;
+}
+
+void RTC_TimerDeleteMs(rtc_timer_handle_t handle)
+{
+    rtc_timer_t *t = (rtc_timer_t *)handle;
+    taskENTER_CRITICAL();
+    if (ms_timer_head == t) {
+        ms_timer_head = t->next;
+    } else {
+        rtc_timer_t *p = ms_timer_head;
+        while (p && p->next != t) p = p->next;
+        if (p) p->next = t->next;
+    }
+    taskEXIT_CRITICAL();
+    vPortFree(t);
+    rtc_arm_alarm_b();
+}
+
+/* Alarm B fires at the earliest ms timer target (single shot). */
+void HAL_RTCEx_AlarmBEventCallback(RTC_HandleTypeDef *hrtc)
+{
+    (void)hrtc;
+    uint32_t now_ms = rtc_get_uptime_ms();
+    BaseType_t xHigherPriorityTaskWoken = pdFALSE;
+
+    while (ms_timer_head && ms_timer_head->deadline_ms <= now_ms) {
+        rtc_timer_t *t = ms_timer_head;
+        ms_timer_head = t->next;
+        if (t->callback) t->callback(t->arg);
+        vPortFree(t);
+    }
+    rtc_arm_alarm_b();
+    portYIELD_FROM_ISR(xHigherPriorityTaskWoken);
+}
+#endif
+
+#ifdef TEST
+/* test pool for unit tests */
+static rtc_timer_t timer_pool[16];
+static int timer_pool_idx = 0;
+
+rtc_timer_handle_t RTC_TimerCreate(uint32_t period_sec, uint8_t mode,
+                                    rtc_timer_cb_t callback, void *arg) {
+    if (timer_pool_idx >= 16) return NULL;
+    rtc_timer_t *t = &timer_pool[timer_pool_idx++];
+    t->period_sec = period_sec;
+    t->mode       = mode;
+    t->callback   = callback;
+    t->arg        = arg;
+    t->deadline_sec = period_sec; /* simplified for tests */
+    timer_insert_sorted(t);
+    return (rtc_timer_handle_t)t;
+}
+
+rtc_timer_handle_t RTC_TimerCreateMs(uint32_t delay_ms,
+                                     rtc_timer_cb_t callback, void *arg) {
+    if (timer_pool_idx >= 16) return NULL;
+    rtc_timer_t *t = &timer_pool[timer_pool_idx++];
+    t->period_sec   = 0;
+    t->mode         = RTC_TIMER_MODE_ONE_SHOT_MS;
+    t->callback     = callback;
+    t->arg          = arg;
+    t->next         = NULL;
+    t->deadline_ms  = rtc_get_uptime_ms() + delay_ms;
+    if (!ms_timer_head || t->deadline_ms <= ms_timer_head->deadline_ms) {
+        t->next = ms_timer_head;
+        ms_timer_head = t;
+    } else {
+        rtc_timer_t *p = ms_timer_head;
+        while (p->next && p->next->deadline_ms < t->deadline_ms) p = p->next;
+        t->next = p->next;
+        p->next = t;
+    }
+    return (rtc_timer_handle_t)t;
+}
+
+void RTC_TimerDeleteMs(rtc_timer_handle_t handle) {
+    rtc_timer_t *t = (rtc_timer_t *)handle;
+    if (ms_timer_head == t) {
+        ms_timer_head = t->next;
+    } else {
+        rtc_timer_t *p = ms_timer_head;
+        while (p && p->next != t) p = p->next;
+        if (p) p->next = t->next;
+    }
+}
+
+/* TEST stub for RTC SSR-based uptime */
+uint32_t rtc_get_uptime_ms(void) { return rtc_uptime_sec * 1000U; }
+#endif

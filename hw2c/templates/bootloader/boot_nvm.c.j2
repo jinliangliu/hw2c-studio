@@ -1,0 +1,105 @@
+/**
+ * @file    boot_nvm.c
+ * @brief   TAMP 备份寄存器驱动的启动标志存储实现
+ *          依赖 stm32g0xx.h (CMSIS)，不依赖 HAL。
+ */
+
+#include "boot_nvm.h"
+#ifdef TEST
+/* 主机单测：mock_hal.h 提供 TAMP/PWR/RCC 的寄存器模型（含可复位的静态存储），
+ * 于是备份寄存器语义（掉电保持、魔数初始化）可以在主机上被完整验证。 */
+#include "mock_hal.h"
+#else
+#include "stm32g0xx.h"
+#endif
+
+/* TAMP BKP 寄存器分配:
+ *   BKP0R = 启动失败计数器
+ *   BKP1R = 当前活动槽位 (0=A, 1=B)
+ *   BKP2R = App 启动成功标志
+ *   BKP3R = NVM 初始化魔数（校验寄存器是否已初始化）
+ */
+#define BOOT_NVM_INIT_MAGIC  0x4E564D00UL   /* "NVM\0" */
+
+/* ---------- 初始化 ---------- */
+
+void boot_nvm_init(void)
+{
+    /* 使能 PWR 时钟（TAMP 备份域依赖 PWR 的 DBP 位解锁） */
+    RCC->APBENR1 |= RCC_APBENR1_PWREN;
+
+    /* 使能 RTC/TAMP 时钟 */
+    RCC->APBENR1 |= RCC_APBENR1_RTCAPBEN;
+
+    /* 解锁备份域写保护（PWR DBP 位） */
+    PWR->CR1 |= PWR_CR1_DBP;
+
+    /* 校验 NVM 区域是否已初始化 — 首次上电 TAMP BKP 寄存器为随机值 */
+    if (TAMP->BKP3R != BOOT_NVM_INIT_MAGIC) {
+        boot_nvm_reset();
+        TAMP->BKP3R = BOOT_NVM_INIT_MAGIC;
+    }
+}
+
+/* ---------- 复位 ---------- */
+
+void boot_nvm_reset(void)
+{
+    TAMP->BKP0R = 0;                     /* 计数器归零 */
+    TAMP->BKP1R = BOOT_SLOT_A;           /* 默认槽位 A */
+    TAMP->BKP2R = 0;                     /* 清除启动标志 */
+}
+
+/* ---------- 计数器 ---------- */
+
+uint32_t boot_nvm_get_attempt_count(void)
+{
+    return TAMP->BKP0R;
+}
+
+void boot_nvm_inc_attempt_count(void)
+{
+    TAMP->BKP0R++;
+}
+
+void boot_nvm_clear_attempt_count(void)
+{
+    TAMP->BKP0R = 0;
+}
+
+/* ---------- 槽位 ---------- */
+
+uint32_t boot_nvm_get_active_slot(void)
+{
+    uint32_t slot = TAMP->BKP1R;
+    /* 非法值回退到 Slot A */
+    if (slot != BOOT_SLOT_A && slot != BOOT_SLOT_B) {
+        TAMP->BKP1R = BOOT_SLOT_A;
+        return BOOT_SLOT_A;
+    }
+    return slot;
+}
+
+void boot_nvm_swap_active_slot(void)
+{
+    uint32_t current = boot_nvm_get_active_slot();
+    TAMP->BKP1R = (current == BOOT_SLOT_A) ? BOOT_SLOT_B : BOOT_SLOT_A;
+    TAMP->BKP0R = 0;                     /* 切换时计数器归零 */
+}
+
+/* ---------- 启动标志 ---------- */
+
+bool boot_nvm_is_boot_ok(void)
+{
+    return (TAMP->BKP2R == BOOT_OK_MAGIC);
+}
+
+void boot_nvm_set_boot_ok(void)
+{
+    TAMP->BKP2R = BOOT_OK_MAGIC;
+}
+
+void boot_nvm_clear_boot_ok(void)
+{
+    TAMP->BKP2R = 0;
+}

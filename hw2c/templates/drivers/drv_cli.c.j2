@@ -1,0 +1,1500 @@
+{#
+    drv_cli.c.j2 - CLI debug shell driver implementation
+    Interactive UART-based command shell for STM32G0B1 / FreeRTOS.
+
+    Architecture:
+      UART RX ISR → LwRB ring buffer → cli_rx_sem
+           ↓
+      cli_task  →  hw2c_cli_input(ch)   (line edit, VT100, history, tab)
+           ↓
+      hw2c_cli dispatch  →  wrapper  →  old-style cmd_handler(argc, argv, cli_output)
+
+    All line-editing, history navigation, and tab completion are
+    delegated to hw2c_cli.  Command handlers retain the legacy
+    cli_output_fn signature for backward compatibility.
+#}
+
+#ifdef TEST
+#include "mock_hal.h"
+#else
+#include "stm32g0xx_hal.h"
+#endif
+
+#include "drv_{{ peripheral.name }}.h"
+#include <string.h>
+#include <stdio.h>
+#include <stdarg.h>
+
+#ifndef TEST
+#include "FreeRTOS.h"
+#include "task.h"
+#include "semphr.h"
+#endif
+#include "lwrb.h"
+
+{% if has_log %}
+#include "drv_log.h"
+{% endif %}
+/* 异常诊断（FR-15.7）：CLI 是"当前在跑什么"最重要的一条线索来源，命令进出
+ * 都要登记 tag；主动软件复位也要留下"是谁要求复位的"。 */
+#include "hw2c_diag.h"
+#include "hw2c_fault.h"
+{% if has_led %}
+#include "led_component.h"
+{% endif %}
+{% if has_telemetry %}
+#include "telemetry.h"
+{% endif %}
+{% if has_rtc %}
+{% for p in peripherals if p.type == 'Internal_RTC' %}
+#include "drv_{{ p.name }}.h"
+{% endfor %}
+{% endif %}
+{% if has_power_mgr %}
+#include "power_mgr.h"
+{% endif %}
+{% if has_modbus %}
+{% for p in peripherals if p.type == 'Protocol_Modbus' %}
+#include "drv_{{ p.name }}.h"
+{% endfor %}
+{% endif %}
+{% if has_cellular %}
+{% for p in peripherals if p.type == 'Cellular_4G' %}
+#include "drv_{{ p.name }}.h"
+{% endfor %}
+{% endif %}
+{% if has_mqtt %}
+{% for p in peripherals if p.type == 'Protocol_MQTT' %}
+#include "drv_{{ p.name }}.h"
+{% endfor %}
+{% endif %}
+{#
+  `fota` 子命令查的是**接收侧状态机**（fota_get_state / fota_get_progress），
+  它们住在 drv_fota.{c,h} 里。所以这里的开关必须是 has_fota_receive（接收驱动
+  是否存在），而不是 has_fota（= bootloader and uart，只说明"整条 OTA 链路有条件"）。
+  P3 重写 drv_fota 之前 has_fota_receive 恒假，这几处一并消失 —— 这正是我们要的：
+  没有驱动就不注册命令，而不是留一个引用不存在符号的 CLI。
+#}
+{% if has_fota_receive %}
+#include "drv_fota.h"
+/* YMODEM 通道（`fota ymodem`）。两条传输共用同一个接收链路，但入口与节拍的
+ * 驱动方式是分开的，所以 CLI 两个头都要。 */
+#include "drv_fota_ymodem.h"
+{% endif %}
+{% if has_temp_sensor %}
+{% for p in peripherals if p.type == 'Internal_TempSensor' %}
+#include "drv_{{ p.name }}.h"
+{% endfor %}
+{% endif %}
+{% if has_pwm %}
+{% for p in peripherals if p.type == 'Internal_PWM' %}
+#include "drv_{{ p.name }}.h"
+{% endfor %}
+{% endif %}
+{% if has_i2c %}
+#include "i2c_api.h"
+{% endif %}
+{% if has_spi %}
+#include "spi_api.h"
+{% endif %}
+{% if has_mpu6050 %}
+{% for p in peripherals if p.type in ['I2C_Sensor_MPU6050', 'SPI_Sensor_MPU6500'] %}
+#include "drv_{{ p.name }}.h"
+{% endfor %}
+{% endif %}
+{% if has_fall_detect %}
+{% set fd_comp = components | selectattr('type', 'eq', 'fall_detect') | first %}
+{% endif %}
+{% if has_foc %}
+{% set motor_comp = components | selectattr('type', 'eq', 'foc_motor') | first %}
+{% set knob_comp = components | selectattr('type', 'eq', 'knob') | first %}
+{% for p in peripherals if p.type == 'FOC_Motor' %}
+#include "drv_{{ p.name }}.h"
+{% endfor %}
+{% endif %}
+{% if has_pid_ctrl %}
+{% set pid_comp = components | selectattr('type', 'eq', 'pid_ctrl') | first %}
+{% for p in peripherals if p.type == 'I2C_Pressure' %}
+#include "drv_{{ p.name }}.h"
+{% endfor %}
+{% endif %}
+
+/* ==================================================================
+ *  Static module state
+ * ================================================================== */
+
+static UART_HandleTypeDef *cli_huart;
+static SemaphoreHandle_t   cli_rx_sem = NULL;
+
+/* 二进制接收侧的接管回调（见 drv_cli.h 的说明）。
+ * 非 NULL 时 cli_task() 不再把字节喂给行编辑器，而是整批交给它。 */
+static cli_rx_sink_t       cli_rx_sink = NULL;
+
+/* Ring buffer — powered by LwRB (third-party, MIT) */
+static uint8_t      cli_ringbuf_data[CLI_RINGBUF_SIZE];
+static lwrb_t       cli_ringbuf;
+
+/* hw2c_cli engine — handles line editing, VT100, history, tab */
+static hw2c_cli_t   cli_inst;
+static char          cli_line_buf[HW2C_CLI_CFG_MAX_CMD_LEN];
+static char          cli_hist_buf[HW2C_CLI_CFG_HISTORY_DEPTH
+                                  * HW2C_CLI_CFG_MAX_CMD_LEN];
+
+/* Legacy command table (kept for backward compat with tests) */
+static cli_command_t  cli_commands[CLI_MAX_COMMANDS];
+static int            cli_cmd_count = 0;
+static const char    *cli_prompt = CLI_PROMPT_DEFAULT;
+
+/* ==================================================================
+ *  UART output helpers
+ * ================================================================== */
+
+static void cli_uart_putc(char c)
+{
+    /* CLI TX shares the log ring + TXE ISR drain: single writer to TDR,
+     * no byte races with the log stream, and no bytes lost after STOP. */
+    log_putc(c);
+}
+
+void cli_output(const char *fmt, ...)
+{
+    char buf[128];
+    va_list args;
+    va_start(args, fmt);
+    (void)vsnprintf(buf, sizeof(buf), fmt, args);
+    va_end(args);
+    buf[sizeof(buf) - 1] = '\0';
+    hw2c_cli_puts(&cli_inst, buf);
+}
+
+/* ==================================================================
+ *  Command table management (legacy — kept for test/shell compat)
+ * ================================================================== */
+
+void cli_register_command(const char *name, const char *help,
+                          cli_cmd_handler_t handler)
+{
+    if (cli_cmd_count >= CLI_MAX_COMMANDS) {
+        return;
+    }
+    cli_commands[cli_cmd_count].name    = name;
+    cli_commands[cli_cmd_count].help    = help;
+    cli_commands[cli_cmd_count].handler = handler;
+    cli_cmd_count++;
+}
+
+static cli_command_t *cli_find_command(const char *name)
+{
+    int i;
+    for (i = 0; i < cli_cmd_count; i++) {
+        if (strcmp(cli_commands[i].name, name) == 0) {
+            return &cli_commands[i];
+        }
+    }
+    return NULL;
+}
+
+/* ==================================================================
+ *  Built-in command handlers  (legacy cli_output_fn signature)
+ * ================================================================== */
+
+static void cmd_help(int argc, char *argv[], cli_output_fn out)
+{
+    int i;
+    (void)argc;
+    (void)argv;
+    out("Available commands:\r\n");
+    for (i = 0; i < cli_cmd_count; i++) {
+        out("  %-16s - %s\r\n", cli_commands[i].name, cli_commands[i].help);
+    }
+}
+
+static void cmd_version(int argc, char *argv[], cli_output_fn out)
+{
+    (void)argc;
+    (void)argv;
+    /* 版本号来自 task.yaml 的 `project.version`（生成期解析成 major<<16|minor<<8|patch）。
+     *
+     * ⚠️ 这里曾经是一个**永远取不到的**条件分支（判据是 fw_version is defined，
+     * 而上下文里从来没有这个键），于是每次都打印硬编码的 "1.0.0" —— banner 那边
+     * 同样写死 "v1.0"。后果不是报错，而是差分 OTA 升级完之后版本号纹丝不动，
+     * 看起来像"升级没生效"。判据是"配置里写的版本必须原样出现在固件里"，
+     * 护栏见 generator/tests/test_template_render.py
+     * 的 test_the_configured_project_version_reaches_the_firmware。 */
+{% if project_version is defined %}
+    /* {{ project_version }} —— 十六进制是为了让 C 里能直接看出 major/minor/patch */
+    out("Firmware version: %d.%d.%d\r\n",
+        ({{ "0x%06XUL" | format(project_version_packed) }} >> 16) & 0xFF,
+        ({{ "0x%06XUL" | format(project_version_packed) }} >> 8) & 0xFF,
+        {{ "0x%06XUL" | format(project_version_packed) }} & 0xFF);
+{% else %}
+    /* 只在拿不到上下文的特殊渲染路径下出现（生成链路恒有 project_version）。 */
+    out("Firmware version: unknown\r\n");
+{% endif %}
+    out("Build: %s %s\r\n", __DATE__, __TIME__);
+}
+
+static void cmd_uptime(int argc, char *argv[], cli_output_fn out)
+{
+    (void)argc;
+    (void)argv;
+    {
+        TickType_t ticks   = xTaskGetTickCount();
+        uint32_t   seconds = ticks / 1000;
+        uint32_t   hours   = seconds / 3600;
+        uint32_t   minutes = (seconds % 3600) / 60;
+        uint32_t   secs    = seconds % 60;
+        out("Uptime: %lu:%02lu:%02lu\r\n", hours, minutes, secs);
+    }
+}
+
+static void cmd_free(int argc, char *argv[], cli_output_fn out)
+{
+    (void)argc;
+    (void)argv;
+    out("Free heap: %lu bytes\r\n", xPortGetFreeHeapSize());
+}
+
+{% if has_temp_sensor %}
+extern uint32_t _etext;  /* linker symbol: end of .text in flash */
+
+static void cmd_sysinfo(int argc, char *argv[], cli_output_fn out)
+{
+    (void)argc;
+    (void)argv;
+
+    {
+        int16_t temp_raw = temp_sensor_read_celsius();
+        int16_t temp_offset = (int16_t){{ temp_offset_deci }};  /* configurable from hardware.yaml */
+        int16_t temp_cal = temp_raw + temp_offset;
+        int16_t temp_int = temp_cal / 10;
+        int16_t temp_dec = (temp_cal < 0) ? (-temp_cal) % 10 : temp_cal % 10;
+        out("Temperature : %d.%d C\r\n", temp_int, temp_dec);
+    }
+
+    {
+        size_t free_heap = xPortGetFreeHeapSize();
+        size_t used_heap = configTOTAL_HEAP_SIZE - free_heap;
+        out("Heap        : %u / %u bytes (used / total)\r\n",
+            (unsigned)used_heap, (unsigned)configTOTAL_HEAP_SIZE);
+    }
+
+    {
+        unsigned long used_flash  = (unsigned long)&_etext - 0x08000000UL;
+        unsigned long total_flash = {{ flash_kb }}UL * 1024UL;
+        out("Flash       : %lu / %lu bytes (used / total)\r\n",
+            used_flash, total_flash);
+    }
+}
+{% endif %}
+
+static void cmd_tasks(int argc, char *argv[], cli_output_fn out)
+{
+    (void)argc;
+    (void)argv;
+    {
+        char task_buf[512];
+        vTaskList(task_buf);
+        out("%s", task_buf);
+    }
+}
+
+static void cmd_reset(int argc, char *argv[], cli_output_fn out)
+{
+    (void)argc;
+    (void)argv;
+    out("Resetting...\r\n");
+    vTaskDelay(100);
+    /*
+     * 复位前登记一笔：这次复位是**人要求的**，不是故障。
+     * 不做这件事的话，开机横幅里"上次复位"一片空白，现场无法区分
+     * "运行了几周后自己重启"和"有人敲了 reset"。lr 由 hw2c_diag_note()
+     * 自己取（就是本函数里这一行的下一条指令）。
+     */
+    hw2c_diag_note(HW2C_FAULT_SOFT_RESET);
+    NVIC_SystemReset();
+}
+
+/*
+ * 故障诊断（FR-15.7）
+ *
+ * `diag last`  —— 打印上次复位前的快照，不必等下次开机。
+ * `diag crash` —— 故意触发 HardFault。这是整条诊断链路**可复现的注入点**：
+ *                 没有它，"HardFault 时会不会打出地址和模块"只能靠运气碰。
+ */
+static void cmd_diag(int argc, char *argv[], cli_output_fn out)
+{
+    char line[HW2C_DIAG_LINE_LEN];
+
+    if (argc < 2) {
+        out("Usage: diag last | diag crash\r\n");
+        return;
+    }
+
+    if (strcmp(argv[1], "last") == 0) {
+        (void)hw2c_diag_format_last(line, sizeof(line));
+        out("%s\r\n", line);
+        return;
+    }
+
+    if (strcmp(argv[1], "crash") == 0) {
+        volatile uint32_t *trap = (volatile uint32_t *)0xDEADBEE0UL;
+
+        out("crashing on purpose (store to an unmapped address)...\r\n");
+{% if has_log %}
+        /* 先把这句话刷出去：HardFault 之后 TXE 中断不会再被服务。 */
+        log_flush();
+{% endif %}
+        /*
+         * 0xDEADBEE0 没有被任何外设解码，M0+ 上必然 BusFault → HardFault。
+         * 打印出来的 PC 应当落在 cmd_diag() 里这一行 —— 这是"故障点地址"
+         * 是不是真的指向故障点的一个自证。
+         */
+        *trap = 0xDEADUL;
+        out("crash did not fault?!\r\n");
+        return;
+    }
+
+    out("Unknown diag subcommand: %s\r\n", argv[1]);
+}
+
+/* ==================================================================
+ *  Conditional command: GPIO
+ * ================================================================== */
+
+{% if has_led or pins|length > 0 %}
+/* Named cli_strcasecmp to avoid conflict with libc strcasecmp on host */
+static int cli_strcasecmp(const char *a, const char *b)
+{
+    while (*a && *b) {
+        char ca = (*a >= 'A' && *a <= 'Z') ? *a + 32 : *a;
+        char cb = (*b >= 'A' && *b <= 'Z') ? *b + 32 : *b;
+        if (ca != cb) return ca - cb;
+        a++; b++;
+    }
+    return *a - *b;
+}
+
+static int cli_pin_lookup(const char *name, GPIO_TypeDef **port,
+                          uint16_t *pin_num)
+{
+{% for pin in pins %}
+    if (cli_strcasecmp(name, "{{ pin.id }}") == 0) {
+        *port = GPIO{{ pin.id[1] }};
+        *pin_num = GPIO_PIN_{{ pin.id[2:] }};
+        return 0;
+    }
+{% endfor %}
+    return -1;
+}
+
+static void cmd_gpio(int argc, char *argv[], cli_output_fn out)
+{
+    if (argc < 2) {
+        out("Usage: gpio read <pin> | gpio write <pin> <0|1>\r\n");
+        out("Available pins: {% for pin in pins %}{{ pin.id }} {% endfor %}\r\n");
+        return;
+    }
+    if (strcmp(argv[1], "read") == 0) {
+        GPIO_TypeDef *port;
+        uint16_t      pn;
+        if (argc < 3) { out("Usage: gpio read <pin>\r\n"); return; }
+        if (cli_pin_lookup(argv[2], &port, &pn) != 0) {
+            out("Unknown pin: %s\r\n", argv[2]);
+            return;
+        }
+        {
+            GPIO_PinState state = HAL_GPIO_ReadPin(port, pn);
+            out("%s: %d\r\n", argv[2], state);
+        }
+    } else if (strcmp(argv[1], "write") == 0) {
+        GPIO_TypeDef *port;
+        uint16_t      pn;
+        if (argc < 4) { out("Usage: gpio write <pin> <0|1>\r\n"); return; }
+        if (cli_pin_lookup(argv[2], &port, &pn) != 0) {
+            out("Unknown pin: %s\r\n", argv[2]);
+            return;
+        }
+        {
+            GPIO_PinState val = (argv[3][0] == '1') ? GPIO_PIN_SET
+                                                    : GPIO_PIN_RESET;
+            HAL_GPIO_WritePin(port, pn, val);
+            out("%s -> %d\r\n", argv[2], val);
+        }
+    } else {
+        out("Unknown gpio subcommand: %s\r\n", argv[1]);
+    }
+}
+{% endif %}
+
+/* ==================================================================
+ *  Conditional command: LED
+ * ================================================================== */
+
+{% if has_led %}
+static void cmd_led(int argc, char *argv[], cli_output_fn out)
+{
+    if (argc < 2) { out("Usage: led on|off|toggle\r\n"); return; }
+    /* Drive the LED component pattern instead of poking the GPIO: the
+     * component step re-writes the pin every period, so a direct write
+     * would be overwritten within 50 ms. */
+    if (strcmp(argv[1], "on") == 0) {
+        led_set_pattern_by_index(0, LED_PATTERN_ON);
+        out("LED ON\r\n");
+    } else if (strcmp(argv[1], "off") == 0) {
+        led_set_pattern_by_index(0, LED_PATTERN_OFF);
+        out("LED OFF\r\n");
+    } else if (strcmp(argv[1], "toggle") == 0) {
+        led_toggle_pattern(0);
+        out("LED TOGGLED\r\n");
+    } else {
+        out("Usage: led on|off|toggle\r\n");
+    }
+}
+{% endif %}
+
+/* ==================================================================
+ *  Conditional commands: RTC, Modbus, Cellular, MQTT, FOTA
+ * ================================================================== */
+
+{% if has_rtc %}
+static void cmd_rtc(int argc, char *argv[], cli_output_fn out)
+{
+    if (argc < 2) {
+        out("Usage: rtc time | rtc set <HH:MM:SS>\r\n");
+        return;
+    }
+    if (strcmp(argv[1], "time") == 0) {
+        RTC_TimeTypeDef t;
+        RTC_DateTypeDef d;
+        HAL_RTC_GetTime(&hrtc, &t, RTC_FORMAT_BIN);
+        HAL_RTC_GetDate(&hrtc, &d, RTC_FORMAT_BIN);
+        out("RTC Time: %02d:%02d:%02d  Date: %02d/%02d/%02d\r\n",
+            t.Hours, t.Minutes, t.Seconds,
+            d.Date, d.Month, (int)d.Year + 2000);
+    } else if (strcmp(argv[1], "set") == 0) {
+        int hh, mm, ss;
+        if (argc < 3) { out("Usage: rtc set <HH:MM:SS>\r\n"); return; }
+        if (sscanf(argv[2], "%d:%d:%d", &hh, &mm, &ss) != 3) {
+            out("Invalid time format. Use HH:MM:SS\r\n");
+            return;
+        }
+        {
+            /* Preserve the current date, apply the new time via the RTC
+             * driver so the uptime epoch and all timer deadlines are
+             * rescheduled consistently. */
+            rtc_time_t now = {0};
+            RTC_GetTime(&now);
+            now.hour  = (uint8_t)hh;
+            now.min   = (uint8_t)mm;
+            now.sec   = (uint8_t)ss;
+            RTC_SetTime(&now);
+            out("RTC time set to %02d:%02d:%02d\r\n", hh, mm, ss);
+        }
+    } else {
+        out("Unknown rtc subcommand: %s\r\n", argv[1]);
+    }
+}
+{% endif %}
+
+{% if has_fall_detect %}
+/* ---- Fall detection status ---- */
+const char *{{ fd_comp.name }}_get_state_name(void);
+uint32_t    {{ fd_comp.name }}_get_events(void);
+float       {{ fd_comp.name }}_get_last_impact_g(void);
+uint32_t    {{ fd_comp.name }}_get_read_failures(void);
+static void cmd_fall(int argc, char *argv[], cli_output_fn out)
+{
+    (void)argc;
+    (void)argv;
+    out("Fall detector: state=%s events=%lu last_impact=%.1fg failures=%lu\r\n",
+        {{ fd_comp.name }}_get_state_name(),
+        (unsigned long){{ fd_comp.name }}_get_events(),
+        (double){{ fd_comp.name }}_get_last_impact_g(),
+        (unsigned long){{ fd_comp.name }}_get_read_failures());
+}
+{% endif %}
+
+{% if has_pid_ctrl %}
+/* ---- Solenoid PID pressure control ---- */
+int {{ pid_comp.name }}_set_setpoint(float kpa);
+int {{ pid_comp.name }}_start(void);
+int {{ pid_comp.name }}_stop(void);
+int {{ pid_comp.name }}_vent(void);
+int {{ pid_comp.name }}_reset_fault(void);
+int {{ pid_comp.name }}_start_autotune(float target, int cycles);
+int {{ pid_comp.name }}_get_autotune(int *active, const char **stage,
+                                    float *target);
+int {{ pid_comp.name }}_start_steptune(float duty, float stop_pressure);
+int {{ pid_comp.name }}_get_steptune(int *active, const char **stage,
+                                    float *duty, float *stop);
+/* Manual/automatic output arbitration (see pid_ctrl_component.c) */
+int {{ pid_comp.name }}_manual_output_allowed(void);
+const uint8_t *{{ pid_comp.name }}_owned_channels(void);
+int {{ pid_comp.name }}_get_status(float *pressure, float *setpoint,
+                                  uint32_t *duty, uint32_t *stage,
+                                  uint32_t *fault);
+const char *{{ pid_comp.name }}_stage_name(void);
+static void cmd_solenoid(int argc, char *argv[], cli_output_fn out)
+{
+    if (argc < 2) {
+        out("Usage: solenoid start [val] | stop | vent | set <val> | "
+            "tune <target> [cycles] | step_test <duty> <stop_kpa> | "
+            "reset | status\r\n");
+        return;
+    }
+    if (strcmp(argv[1], "start") == 0) {
+        if (argc >= 3) {
+            float kpa;
+            if (sscanf(argv[2], "%f", &kpa) == 1) {
+                out("solenoid: %s\r\n",
+                    ({{ pid_comp.name }}_set_setpoint(kpa) == 0)
+                        ? "ramp up started" : "rejected (range/fault)");
+                return;
+            }
+        }
+        out("solenoid: %s\r\n",
+            ({{ pid_comp.name }}_start() == 0) ? "started" : "not ready/fault");
+    } else if (strcmp(argv[1], "stop") == 0) {
+        {{ pid_comp.name }}_stop();
+        out("solenoid stopped\r\n");
+    } else if (strcmp(argv[1], "vent") == 0) {
+        {{ pid_comp.name }}_vent();
+        out("solenoid venting\r\n");
+    } else if (strcmp(argv[1], "set") == 0 && argc >= 3) {
+        float kpa;
+        if (sscanf(argv[2], "%f", &kpa) == 1) {
+            out("solenoid: %s\r\n",
+                ({{ pid_comp.name }}_set_setpoint(kpa) == 0)
+                    ? "setpoint updated" : "rejected (range/fault)");
+        } else {
+            out("Usage: solenoid set <kpa>\r\n");
+        }
+    } else if (strcmp(argv[1], "reset") == 0) {
+        {{ pid_comp.name }}_reset_fault();
+        out("solenoid fault cleared\r\n");
+    } else if (strcmp(argv[1], "tune") == 0 && argc >= 3) {
+        float target;
+        int cycles = 2;
+        if (sscanf(argv[2], "%f", &target) != 1) {
+            out("Usage: solenoid tune <target> [cycles]\r\n");
+            return;
+        }
+        if (argc >= 4) {
+            sscanf(argv[3], "%d", &cycles);
+        }
+        out("solenoid: %s\r\n",
+            ({{ pid_comp.name }}_start_autotune(target, cycles) == 0)
+                ? "autotune started" : "rejected (range/busy)");
+    } else if (strcmp(argv[1], "step_test") == 0 && argc >= 4) {
+        float duty, stop_kpa;
+        if (sscanf(argv[2], "%f", &duty) != 1 ||
+            sscanf(argv[3], "%f", &stop_kpa) != 1) {
+            out("Usage: solenoid step_test <duty> <stop_kpa>\r\n");
+            return;
+        }
+        out("solenoid: %s\r\n",
+            ({{ pid_comp.name }}_start_steptune(duty, stop_kpa) == 0)
+                ? "step test started" : "rejected (range/busy)");
+    } else if (strcmp(argv[1], "status") == 0) {
+        float p = 0.0f, sp = 0.0f;
+        uint32_t duty = 0, stage = 0, fault = 0;
+        int tune_active = 0;
+        const char *tune_stage = "-";
+        float tune_target = 0.0f;
+        int step_active = 0;
+        const char *step_stage = "-";
+        float step_duty = 0.0f, step_stop = 0.0f;
+        if ({{ pid_comp.name }}_get_status(&p, &sp, &duty, &stage, &fault) != 0) {
+            out("solenoid not ready\r\n");
+            return;
+        }
+        (void){{ pid_comp.name }}_get_autotune(&tune_active, &tune_stage,
+                                               &tune_target);
+        (void){{ pid_comp.name }}_get_steptune(&step_active, &step_stage,
+                                               &step_duty, &step_stop);
+        out("solenoid: stage=%s pressure=%.1fkPa setpoint=%.1fkPa "
+            "duty=%lu%% fault=%lu tune=%s%s%s step=%s%s%s\r\n",
+            {{ pid_comp.name }}_stage_name(), (double)p, (double)sp,
+            (unsigned long)duty, (unsigned long)fault,
+            tune_active ? "ACTIVE(" : "-", tune_stage,
+            tune_active ? ")" : "",
+            step_active ? "ACTIVE(" : "-", step_stage,
+            step_active ? ")" : "");
+    } else {
+        out("Unknown solenoid subcommand: %s\r\n", argv[1]);
+    }
+}
+{% endif %}
+
+{% if has_foc %}
+/* ---- FOC motor / knob status ---- */
+{% if motor_comp %}
+int {{ motor_comp.name }}_get_state({{ (peripherals | selectattr('type', 'eq', 'FOC_Motor') | first).name }}_state_t *out);
+{% endif %}
+{% if knob_comp %}
+float    {{ knob_comp.name }}_get_torque_nm(void);
+uint32_t {{ knob_comp.name }}_get_turns(void);
+{% endif %}
+static void cmd_motor(int argc, char *argv[], cli_output_fn out)
+{
+    {{ (peripherals | selectattr('type', 'eq', 'FOC_Motor') | first).name }}_state_t st;
+    (void)argc; (void)argv;
+    if ({{ motor_comp.name }}_get_state(&st) != 0) {
+        out("motor not ready\r\n");
+        return;
+    }
+    out("iq=%.3fA id=%.3fA torque=%.3fN*m angle=%.2frad speed=%.2frad/s\r\n",
+        (double)st.iq_meas, (double)st.id_meas, (double)st.torque_nm,
+        (double)st.angle_rad, (double)st.velocity_radps);
+}
+{% if knob_comp %}
+static void cmd_knob(int argc, char *argv[], cli_output_fn out)
+{
+    (void)argc; (void)argv;
+    out("knob: torque=%.3fN*m turns=%lu\r\n",
+        (double){{ knob_comp.name }}_get_torque_nm(),
+        (unsigned long){{ knob_comp.name }}_get_turns());
+}
+{% endif %}
+{% endif %}
+
+{% if has_pwm %}
+/* ---- PWM: per-channel duty + frequency ---- */
+{% set pwm_peri = peripherals | selectattr('type', 'eq', 'Internal_PWM') | first %}
+{% if has_pid_ctrl %}
+/*
+ * Is this channel driven by the PID control loop?
+ *
+ * "pwm set" and the PID component write the same PWM channel, so without this
+ * check the command would report success and then be overwritten by the loop
+ * on its next step (or forced back to 0 in the FAULT stage).  The channel list
+ * comes from the component itself, so the actuator wiring in components.yaml
+ * stays the single source of truth.
+ */
+static int pwm_channel_owned_by_pid(unsigned ch)
+{
+    const uint8_t *owned = {{ pid_comp.name }}_owned_channels();
+    while (*owned != 0U) {
+        if ((unsigned)*owned == ch) {
+            return 1;
+        }
+        owned++;
+    }
+    return 0;
+}
+{% endif %}
+static void cmd_pwm(int argc, char *argv[], cli_output_fn out)
+{
+    if (argc < 2) {
+        out("Usage: pwm list | pwm set <ch> <0-100> | pwm freq <hz>\r\n");
+        return;
+    }
+    if (strcmp(argv[1], "list") == 0) {
+        uint32_t ch;
+        for (ch = 1; ch <= PWM_CHANNEL_COUNT; ch++) {
+            uint32_t duty = {{ pwm_peri.name }}_get_duty((uint8_t)ch);
+            out("CH%lu: %lu%%\r\n", (unsigned long)ch, (unsigned long)duty);
+        }
+    } else if (strcmp(argv[1], "set") == 0 && argc >= 4) {
+        unsigned ch, pct;
+        if (sscanf(argv[2], "%u", &ch) != 1 ||
+            sscanf(argv[3], "%u", &pct) != 1) {
+            out("Usage: pwm set <ch> <0-100>\r\n");
+            return;
+        }
+{% if has_pid_ctrl %}
+        /*
+         * The PID loop writes this channel on every step().  Accepting the
+         * command would report success and then be silently overwritten (or
+         * forced to 0 in the FAULT stage), so reject it instead of lying.
+         */
+        if (pwm_channel_owned_by_pid(ch) &&
+            !{{ pid_comp.name }}_manual_output_allowed()) {
+            out("pwm set rejected: CH%u is driven by the PID loop; "
+                "run 'solenoid stop' first\r\n", ch);
+            return;
+        }
+{% endif %}
+        if ({{ pwm_peri.name }}_set_duty((uint8_t)ch, pct) == 0) {
+            out("CH%u duty -> %u%%\r\n", ch, pct);
+        } else {
+            out("pwm set failed (channel or range)\r\n");
+        }
+    } else if (strcmp(argv[1], "freq") == 0 && argc >= 3) {
+        unsigned hz;
+        if (sscanf(argv[2], "%u", &hz) != 1) {
+            out("Usage: pwm freq <hz>\r\n");
+            return;
+        }
+{% if has_pid_ctrl %}
+        /* Frequency is global to the timer: refuse while the loop owns the
+         * actuator, otherwise a valve drive characteristic changes mid-loop. */
+        if (!{{ pid_comp.name }}_manual_output_allowed()) {
+            out("pwm freq rejected: PID loop owns the actuator; "
+                "stop it first\r\n");
+            return;
+        }
+{% endif %}
+        if ({{ pwm_peri.name }}_set_freq(hz) == 0) {
+            out("PWM frequency -> %u Hz (duty preserved)\r\n", hz);
+        } else {
+            out("pwm freq failed (100..100000 Hz)\r\n");
+        }
+    } else {
+        out("Usage: pwm list | pwm set <ch> <0-100> | pwm freq <hz>\r\n");
+    }
+}
+{% endif %}
+
+{% if has_i2c %}
+/* ---- I2C bus tool: scan / read / write (multi-device aware) ---- */
+{% set i2c_first = (peripherals | selectattr('model.interface', 'eq', 'I2C') | map(attribute='bus') | list)[0] %}
+static i2c_handle_t cli_i2c_bus(void)
+{
+    static i2c_handle_t h = NULL;
+    if (h == NULL) {
+        h = i2c_open("{{ i2c_first | lower }}", NULL);
+    }
+    return h;
+}
+
+static void cmd_i2c(int argc, char *argv[], cli_output_fn out)
+{
+    i2c_handle_t h = cli_i2c_bus();
+    if (h == NULL) {
+        out("I2C bus unavailable\r\n");
+        return;
+    }
+    if (argc < 2) {
+        out("Usage: i2c scan | i2c rd <dev> <reg> [len] | i2c wr <dev> <reg> <b0> [b1..]\r\n");
+        return;
+    }
+    if (strcmp(argv[1], "scan") == 0) {
+        uint8_t found[16];
+        int n = i2c_scan(h, found, sizeof(found), 3);
+        out("I2C scan: %d device(s) on %s\r\n", n, i2c_name(h));
+        for (int i = 0; i < n && i < (int)sizeof(found); i++) {
+            out("  0x%02X\r\n", found[i]);
+        }
+    } else if (strcmp(argv[1], "rd") == 0 && argc >= 4) {
+        unsigned dev = 0, reg = 0, len = 1;
+        uint8_t buf[16];
+        sscanf(argv[2], "%x", &dev);
+        sscanf(argv[3], "%x", &reg);
+        if (argc >= 5) {
+            sscanf(argv[4], "%u", &len);
+        }
+        if (len > sizeof(buf)) {
+            len = sizeof(buf);
+        }
+        if (i2c_read_reg(h, (uint8_t)dev, (uint8_t)reg, buf, len, 0) == 0) {
+            out("0x%02X[0x%02X]:", (unsigned)dev, (unsigned)reg);
+            for (unsigned i = 0; i < len; i++) {
+                out(" %02X", buf[i]);
+            }
+            out("\r\n");
+        } else {
+            out("I2C read failed (dev 0x%02X)\r\n", (unsigned)dev);
+        }
+    } else if (strcmp(argv[1], "wr") == 0 && argc >= 5) {
+        unsigned dev = 0, reg = 0, v;
+        uint8_t buf[8];
+        int n = 0;
+        sscanf(argv[2], "%x", &dev);
+        sscanf(argv[3], "%x", &reg);
+        for (int i = 4; i < argc && n < (int)sizeof(buf); i++) {
+            if (sscanf(argv[i], "%x", &v) == 1) {
+                buf[n++] = (uint8_t)v;
+            }
+        }
+        if (i2c_write_reg(h, (uint8_t)dev, (uint8_t)reg, buf, (uint32_t)n, 0) == 0) {
+            out("Wrote %d byte(s) to 0x%02X[0x%02X]\r\n", n, (unsigned)dev, (unsigned)reg);
+        } else {
+            out("I2C write failed (dev 0x%02X)\r\n", (unsigned)dev);
+        }
+    } else {
+        out("Usage: i2c scan | i2c rd <dev> <reg> [len] | i2c wr <dev> <reg> <b0> [b1..]\r\n");
+    }
+}
+{% endif %}
+
+{% if has_mpu6050 %}
+/* ---- MPU6050 status: live sample + fused attitude ---- */
+{% set mpu_peri = peripherals | selectattr('type', 'in', ['I2C_Sensor_MPU6050', 'SPI_Sensor_MPU6500']) | first %}
+{% set mpu_comp = components | selectattr('type', 'eq', 'mpu6050') | first %}
+{% set mpu_is_spi = mpu_peri.get('model', {}).get('interface', '') == 'SPI' %}
+{% set mpu_cs_id = mpu_peri.get('cs_pin', '') %}
+{% set mpu_cs_obj = pins | selectattr('id', 'eq', mpu_cs_id) | first %}
+{% set mpu_cs_label = (mpu_cs_obj.get('label', mpu_cs_id) | lower) if mpu_cs_obj else (mpu_cs_id | lower) %}
+{% if mpu_comp %}
+int {{ mpu_comp.name }}_get_attitude(float *roll, float *pitch, float *yaw);
+{% endif %}
+static void cmd_mpu(int argc, char *argv[], cli_output_fn out)
+{
+{% if mpu_is_spi %}
+    spi_handle_t h;
+{% else %}
+    i2c_handle_t h;
+{% endif %}
+    {{ mpu_peri.name }}_data_t d;
+    float r = 0, p = 0, y = 0;
+    (void)argc;
+    (void)argv;
+
+{% if mpu_is_spi %}
+    h = spi_open("{{ mpu_peri.bus | lower }}", NULL);
+    if (h == NULL) {
+        out("SPI bus unavailable\r\n");
+        return;
+    }
+    if ({{ mpu_peri.name }}_read(h, "{{ mpu_cs_label }}", &d) != 0) {
+        out("MPU6500 read failed (check wiring, CS %s)\r\n", "{{ mpu_cs_label }}");
+        return;
+    }
+{% else %}
+    h = i2c_open("{{ mpu_peri.bus | lower }}", NULL);
+    if (h == NULL) {
+        out("I2C bus unavailable\r\n");
+        return;
+    }
+    if ({{ mpu_peri.name }}_read(h, {{ mpu_peri.get('address', mpu_peri.model.get('address', 0x68)) }}, &d) != 0) {
+        out("MPU6050 read failed (check wiring, addr 0x%02X)\r\n",
+            (unsigned){{ mpu_peri.get('address', mpu_peri.model.get('address', 0x68)) }});
+        return;
+    }
+{% endif %}
+{% if mpu_comp %}
+    if ({{ mpu_comp.name }}_get_attitude(&r, &p, &y) == 0) {
+        out("attitude  roll=%6.1f pitch=%6.1f yaw=%6.1f deg\r\n", r, p, y);
+    }
+{% endif %}
+    out("accel(g)  x=%+.2f y=%+.2f z=%+.2f\r\n", d.accel_g[0], d.accel_g[1], d.accel_g[2]);
+    out("gyro(dps) x=%+.1f y=%+.1f z=%+.1f\r\n", d.gyro_dps[0], d.gyro_dps[1], d.gyro_dps[2]);
+    out("temp      %.2f C\r\n", d.temp_c);
+}
+{% endif %}
+
+{% if has_telemetry %}
+static void cmd_telemetry(int argc, char *argv[], cli_output_fn out)
+{
+    if (argc < 2) {
+        out("Usage: telemetry on|off|status\r\n");
+        return;
+    }
+    if (strcmp(argv[1], "on") == 0) {
+        telemetry_log_set_enabled(true);
+        out("Telemetry snapshot log ON\r\n");
+    } else if (strcmp(argv[1], "off") == 0) {
+        telemetry_log_set_enabled(false);
+        out("Telemetry snapshot log OFF\r\n");
+    } else if (strcmp(argv[1], "status") == 0) {
+        out("Telemetry snapshot log: %s\r\n",
+            telemetry_log_enabled() ? "ON" : "OFF");
+    } else {
+        out("Usage: telemetry on|off|status\r\n");
+    }
+}
+{% endif %}
+
+{% if has_power_mgr %}
+static void cmd_power(int argc, char *argv[], cli_output_fn out)
+{
+    if (argc < 2) {
+        out("Usage: power mode <RUN|SLEEP|STOP0|STOP1> | power sleep | power info\r\n");
+        out("Current allowed: %s\r\n", power_mode_name(power_mgr_allowed_depth()));
+        return;
+    }
+    if (strcmp(argv[1], "mode") == 0 && argc >= 3) {
+        power_mode_t m = POWER_MODE_MAX;
+        for (int i = POWER_MODE_RUN; i < POWER_MODE_MAX; i++) {
+            if (cli_strcasecmp(argv[2], power_mode_name((power_mode_t)i)) == 0) {
+                m = (power_mode_t)i;
+                break;
+            }
+        }
+        if (m == POWER_MODE_MAX || m > POWER_MODE_STOP1) {
+            out("Unsupported mode: %s (use RUN/SLEEP/STOP0/STOP1)\r\n", argv[2]);
+            return;
+        }
+        power_mgr_set_default(m);
+        out("Power mode set to %s\r\n", power_mode_name(m));
+        /*
+         * Setting the default does not mean the depth can actually be
+         * entered: the sleep_compat limits of the running components decide
+         * that.  Report it here instead of failing silently at sleep time.
+         */
+        if (!power_mgr_is_mode_allowed(m)) {
+            out("Note: blocked by %lu active component(s); allowed depth is %s.\r\n",
+                (unsigned long)power_mgr_blocking_count(m),
+                power_mode_name(power_mgr_allowed_depth()));
+        }
+    } else if (strcmp(argv[1], "sleep") == 0) {
+        /*
+         * Explicit debug path: enter the mode selected with "power mode".
+         * (The automatic tickless path uses power_mgr_allowed_depth().)
+         *
+         * Three checks, because this command used to report a successful
+         * STOP1 entry even when the core never left RUN:
+         *   1. the requested depth must be one this build can enter at all;
+         *   2. it must be permitted by the sleep_compat limits of the active
+         *      components — this is the consumer of that interlock, which was
+         *      otherwise declared in components.yaml and never enforced;
+         *   3. power_sleep_now() must report a non-skipped result.
+         */
+        power_mode_t m = power_mgr_get_default();
+        if (m == POWER_MODE_RUN) {
+            out("Allowed depth is RUN - nothing to sleep into.\r\n");
+            return;
+        }
+        if (m > POWER_MODE_STOP1) {
+            out("%s is not implemented on this MCU (use RUN/SLEEP/STOP0/STOP1).\r\n",
+                power_mode_name(m));
+            return;
+        }
+        if (!power_mgr_is_mode_allowed(m)) {
+            out("Refused: %s is blocked by %lu active component(s).\r\n",
+                power_mode_name(m),
+                (unsigned long)power_mgr_blocking_count(m));
+            out("Allowed depth is %s (see: power info).\r\n",
+                power_mode_name(power_mgr_allowed_depth()));
+            return;
+        }
+
+        out("Entering %s (wake by RTC 1s / UART RX / button)...\r\n",
+            power_mode_name(m));
+        uint32_t elapsed = power_sleep_now(m);
+        if (elapsed == POWER_SLEEP_SKIPPED) {
+            /* No low-power entry path in this build (it was generated without
+             * tickless idle).  Claiming a wake-up time here would be false. */
+            out("Not entered: this build has no low-power path "
+                "(generated without tickless idle).\r\n");
+            return;
+        }
+        /* Note: the RTC calendar (authoritative system time) and the HAL
+         * tick are compensated inside power_sleep_now(). The FreeRTOS tick
+         * is intentionally not stepped here (vTaskStepTick() is only valid
+         * from the idle-task tickless path), so tasks simply resume after
+         * the sleep with their delays extended. */
+        out("Woke up after %lu ms, RTC keeps time, RAM intact.\r\n",
+            (unsigned long)elapsed);
+    } else if (strcmp(argv[1], "info") == 0) {
+        power_mgr_log_status();
+    } else {
+        out("Unknown power subcommand: %s\r\n", argv[1]);
+    }
+}
+{% endif %}
+
+{% if has_modbus %}
+static void cmd_modbus(int argc, char *argv[], cli_output_fn out)
+{
+    (void)argc;
+    (void)argv;
+    out("Modbus RTU slave active (protocol handler)\r\n");
+}
+{% endif %}
+
+{% if has_cellular %}
+static void cmd_cellular(int argc, char *argv[], cli_output_fn out)
+{
+    if (argc < 2) {
+        out("Usage: cellular status|imei|csq\r\n");
+        return;
+    }
+    if (strcmp(argv[1], "status") == 0) {
+        int reg = cellular_get_reg_status();
+        out("Network registration: %d\r\n", reg);
+    } else if (strcmp(argv[1], "imei") == 0) {
+        char imei[32];
+        if (cellular_get_imei(imei, sizeof(imei)) == 0) {
+            out("IMEI: %s\r\n", imei);
+        } else {
+            out("Failed to get IMEI\r\n");
+        }
+    } else if (strcmp(argv[1], "csq") == 0) {
+        int csq = cellular_get_csq();
+        out("Signal quality (CSQ): %d\r\n", csq);
+    } else {
+        out("Unknown cellular subcommand: %s\r\n", argv[1]);
+    }
+}
+{% endif %}
+
+{% if has_mqtt %}
+static void cmd_mqtt(int argc, char *argv[], cli_output_fn out)
+{
+    if (argc < 2) {
+        out("Usage: mqtt status | mqtt publish <topic> <payload>\r\n");
+        return;
+    }
+    if (strcmp(argv[1], "status") == 0) {
+        int connected = mqtt_is_connected();
+        out("MQTT: %s\r\n", connected ? "CONNECTED" : "DISCONNECTED");
+    } else if (strcmp(argv[1], "publish") == 0) {
+        int result;
+        if (argc < 4) {
+            out("Usage: mqtt publish <topic> <payload>\r\n");
+            return;
+        }
+        result = mqtt_publish(argv[2], argv[3], strlen(argv[3]), 0);
+        out("Publish result: %d\r\n", result);
+    } else {
+        out("Unknown mqtt subcommand: %s\r\n", argv[1]);
+    }
+}
+{% endif %}
+
+{% if has_fota_receive %}
+/*
+ * FOTA 命令组。
+ *
+ * 两个**入口**，一个接收链路：
+ *
+ *   `recv`   —— 自研帧协议。需要主机侧跑 `generator/fota_sender.py`。
+ *   `ymodem` —— YMODEM（batch / CRC 握手）。用任意终端软件内置的
+ *               "YMODEM 发送"即可，不需要装我们的工具。
+ *
+ * 两条通道收齐之后的处理完全一样（同一个暂存会话层），载荷也是同一串字节
+ * （`.h2cd` 补丁的整条记录）。
+ *
+ * 两个入口都**必须由操作员显式敲命令**，这不是权宜之计而是安全属性：
+ * "一通电就等 START"会让任意串口噪声都可能触发一次 Flash 擦写。
+ * 同理，接管期间行编辑器被旁路，所以**传输中没有"敲个命令取消"这回事** ——
+ * 中止只有三条路：主机发 CAN、本侧重试耗尽、或超时（都对主机可见）。
+ */
+static void cmd_fota(int argc, char *argv[], cli_output_fn out)
+{
+    static const char *state_names[] = {
+        /* 顺序必须与 fota_state_t 一致；ERROR 在最后，见 drv_fota.h 的说明 */
+        "IDLE", "RECEIVING", "READY", "APPLYING", "DONE", "ERROR"
+    };
+
+    if (argc < 2) {
+        out("Usage: fota status | progress | recv | ymodem | apply | erase\r\n");
+        out("  recv   - receive via the H2C frame protocol (host: fota_sender.py)\r\n");
+        out("  ymodem - receive via YMODEM (any terminal app: send with YMODEM)\r\n");
+        return;
+    }
+    if (strcmp(argv[1], "status") == 0) {
+        fota_state_t state = fota_get_state();
+        out("FOTA state: %s\r\n",
+            (state <= FOTA_STATE_ERROR) ? state_names[state] : "UNKNOWN");
+        out("  pending slot: %lu  staged: %lu bytes\r\n",
+            (unsigned long)fota_get_pending_slot(),
+            (unsigned long)fota_get_staged_bytes());
+        if (fota_ymodem_file_name()[0] != '\0') {
+            /* 上一次 YMODEM 收到的文件名。是**诊断**信息：出错时能一眼看出
+             * 是不是操作员选错了文件（选了另一个版本的 .h2cd）。 */
+            out("  ymodem file: %s\r\n", fota_ymodem_file_name());
+        }
+        out("  last error: %d\r\n", fota_get_last_error());
+    } else if (strcmp(argv[1], "progress") == 0) {
+        out("FOTA progress: %lu%%\r\n", (unsigned long)fota_get_progress());
+    } else if (strcmp(argv[1], "recv") == 0) {
+        char msg[32];
+        if (fota_receive_begin(msg, sizeof(msg)) == 0) {
+            /* 提示语走 cli_output()，随后字节流被接管 —— 主机看到这行之后
+             * 再发 START 帧。 */
+            out("FOTA ready, send START frame\r\n");
+        } else {
+            out("FOTA recv refused: %s\r\n", msg);
+        }
+    } else if (strcmp(argv[1], "ymodem") == 0) {
+        char msg[48];
+
+        out("FOTA ymodem: waiting for host YMODEM send...\r\n");
+        if (fota_ymodem_begin(msg, sizeof(msg)) != 0) {
+            /* 拒绝时明说"什么都没启动" —— 上一行已经说了"waiting"，
+             * 不澄清的话操作员会去终端里点发送然后等一个不会来的握手。 */
+            out("FOTA ymodem refused: %s (nothing was started)\r\n", msg);
+        }
+        /* 成功时不再多说话：`fota_ymodem_begin()` 已经把第一个 'C' 发出去了，
+         * 操作员看到的就是它。 */
+    } else if (strcmp(argv[1], "apply") == 0) {
+        out(fota_apply_request() == 0 ? "FOTA apply scheduled\r\n"
+                                      : "FOTA apply refused\r\n");
+    } else if (strcmp(argv[1], "erase") == 0) {
+        out(fota_erase_target() == 0 ? "FOTA target slot erased\r\n"
+                                     : "FOTA erase failed\r\n");
+    } else {
+        out("Unknown fota subcommand: %s\r\n", argv[1]);
+    }
+}
+{% endif %}
+
+/* ==================================================================
+ *  hw2c_cli wrappers — bridge hw2c_cli dispatch to old handlers
+ *
+ *  Each built-in command is registered with hw2c_cli via a thin
+ *  wrapper that forwards (argc, argv) to the legacy handler with
+ *  cli_output as the output function.
+ * ================================================================== */
+
+#define CLI_HW2C_WRAPPER(name) \
+    static void _hw2c_##name(int argc, char *argv[], hw2c_cli_t *cli) \
+    { \
+        (void)cli; \
+        /* 故障瞬间要知道"当时在跑哪个命令"（FR-15.7）。tag 是字符串字面量， \
+         * 静态存储期，diag 只存指针不复制 —— 故障路径上不做任何分配。 */ \
+        hw2c_diag_enter("cli:" #name, 0U); \
+        cmd_##name(argc, argv, cli_output); \
+        hw2c_diag_leave(); \
+    }
+
+CLI_HW2C_WRAPPER(help)
+CLI_HW2C_WRAPPER(version)
+CLI_HW2C_WRAPPER(uptime)
+CLI_HW2C_WRAPPER(free)
+CLI_HW2C_WRAPPER(tasks)
+CLI_HW2C_WRAPPER(reset)
+CLI_HW2C_WRAPPER(diag)
+{% if has_led or pins|length > 0 %}
+CLI_HW2C_WRAPPER(gpio)
+{% endif %}
+{% if has_led %}
+CLI_HW2C_WRAPPER(led)
+{% endif %}
+{% if has_rtc %}
+CLI_HW2C_WRAPPER(rtc)
+{% endif %}
+{% if has_telemetry %}
+CLI_HW2C_WRAPPER(telemetry)
+{% endif %}
+{% if has_pwm %}
+CLI_HW2C_WRAPPER(pwm)
+{% endif %}
+{% if has_power_mgr %}
+CLI_HW2C_WRAPPER(power)
+{% endif %}
+{% if has_i2c %}
+CLI_HW2C_WRAPPER(i2c)
+{% endif %}
+{% if has_mpu6050 %}
+CLI_HW2C_WRAPPER(mpu)
+{% endif %}
+{% if has_fall_detect %}
+CLI_HW2C_WRAPPER(fall)
+{% endif %}
+{% if has_foc %}
+CLI_HW2C_WRAPPER(motor)
+{% if knob_comp %}
+CLI_HW2C_WRAPPER(knob)
+{% endif %}
+{% endif %}
+{% if has_modbus %}
+CLI_HW2C_WRAPPER(modbus)
+{% endif %}
+{% if has_cellular %}
+CLI_HW2C_WRAPPER(cellular)
+{% endif %}
+{% if has_mqtt %}
+CLI_HW2C_WRAPPER(mqtt)
+{% endif %}
+{% if has_fota_receive %}
+CLI_HW2C_WRAPPER(fota)
+{% endif %}
+{% if has_temp_sensor %}
+CLI_HW2C_WRAPPER(sysinfo)
+{% endif %}
+
+/* hw2c_cli static command table */
+static const hw2c_cli_cmd_t _hw2c_commands[] = {
+    {"help",     "Show available commands",      _hw2c_help},
+    {"version",  "Show firmware version",        _hw2c_version},
+    {"uptime",   "Show system uptime",           _hw2c_uptime},
+    {"free",     "Show free heap memory",        _hw2c_free},
+    {"tasks",    "List FreeRTOS tasks",          _hw2c_tasks},
+    {"reset",    "Software reset MCU",           _hw2c_reset},
+    {"diag",     "Fault diagnostics (last/crash)", _hw2c_diag},
+{% if has_led or pins|length > 0 %}
+    {"gpio",     "Read/write GPIO pins",         _hw2c_gpio},
+{% endif %}
+{% if has_led %}
+    {"led",      "Control LED (on/off/toggle)",  _hw2c_led},
+{% endif %}
+{% if has_rtc %}
+    {"rtc",      "RTC time operations",          _hw2c_rtc},
+{% endif %}
+{% if has_telemetry %}
+    {"telemetry","Telemetry snapshot log on/off", _hw2c_telemetry},
+{% endif %}
+{% if has_pwm %}
+    {"pwm",      "PWM duty/freq control",        _hw2c_pwm},
+{% endif %}
+{% if has_power_mgr %}
+    {"power",    "Power modes (sleep/stop)",     _hw2c_power},
+{% endif %}
+{% if has_i2c %}
+    {"i2c",      "I2C bus scan/read/write",      _hw2c_i2c},
+{% endif %}
+{% if has_mpu6050 %}
+    {"mpu",      "MPU6050 IMU + attitude",       _hw2c_mpu},
+{% endif %}
+{% if has_fall_detect %}
+    {"fall",     "Fall detection status",         _hw2c_fall},
+{% endif %}
+{% if has_foc %}
+    {"motor",    "FOC motor status",               _hw2c_motor},
+{% if knob_comp %}
+    {"knob",     "Force-feedback knob status",     _hw2c_knob},
+{% endif %}
+{% endif %}
+{% if has_modbus %}
+    {"modbus",   "Modbus read/write registers",  _hw2c_modbus},
+{% endif %}
+{% if has_cellular %}
+    {"cellular", "Cellular modem status",        _hw2c_cellular},
+{% endif %}
+{% if has_mqtt %}
+    {"mqtt",     "MQTT operations",              _hw2c_mqtt},
+{% endif %}
+{% if has_fota_receive %}
+    {"fota",     "FOTA firmware update",         _hw2c_fota},
+{% endif %}
+{% if has_temp_sensor %}
+    {"sysinfo",  "System info (temp/RAM/flash)", _hw2c_sysinfo},
+{% endif %}
+};
+
+#define HW2C_CMD_COUNT \
+    (sizeof(_hw2c_commands) / sizeof(_hw2c_commands[0]))
+
+/* ==================================================================
+ *  Register all commands (called once from cli_task before the loop)
+ * ================================================================== */
+
+void cli_register_builtin_commands(void)
+{
+    unsigned int i;
+
+    cli_register_command("help",    "Show available commands",      cmd_help);
+    cli_register_command("version", "Show firmware version",        cmd_version);
+    cli_register_command("uptime",  "Show system uptime",           cmd_uptime);
+    cli_register_command("free",    "Show free heap memory",        cmd_free);
+    cli_register_command("tasks",   "List FreeRTOS tasks",          cmd_tasks);
+    cli_register_command("reset",   "Software reset MCU",           cmd_reset);
+    cli_register_command("diag",    "Fault diagnostics (last/crash)", cmd_diag);
+{% if has_led or pins|length > 0 %}
+    cli_register_command("gpio",    "Read/write GPIO pins",         cmd_gpio);
+{% endif %}
+{% if has_led %}
+    cli_register_command("led",     "Control LED (on/off/toggle)",  cmd_led);
+{% endif %}
+{% if has_rtc %}
+    cli_register_command("rtc",     "RTC time operations",          cmd_rtc);
+{% endif %}
+{% if has_telemetry %}
+    cli_register_command("telemetry","Telemetry snapshot log on/off", cmd_telemetry);
+{% endif %}
+{% if has_pwm %}
+    cli_register_command("pwm",     "PWM duty/freq control",         cmd_pwm);
+{% endif %}
+{% if has_power_mgr %}
+    cli_register_command("power",   "Power modes (sleep/stop)",     cmd_power);
+{% endif %}
+{% if has_i2c %}
+    cli_register_command("i2c",     "I2C bus scan/read/write",      cmd_i2c);
+{% endif %}
+{% if has_mpu6050 %}
+    cli_register_command("mpu",     "MPU6050 IMU + attitude",       cmd_mpu);
+{% endif %}
+{% if has_fall_detect %}
+    cli_register_command("fall",    "Fall detection status",        cmd_fall);
+{% endif %}
+{% if has_pid_ctrl %}
+    cli_register_command("solenoid","Solenoid PID pressure control",cmd_solenoid);
+{% endif %}
+{% if has_foc %}
+    cli_register_command("motor",   "FOC motor status",             cmd_motor);
+{% if knob_comp %}
+    cli_register_command("knob",    "Force-feedback knob status",   cmd_knob);
+{% endif %}
+{% endif %}
+{% if has_modbus %}
+    cli_register_command("modbus",  "Modbus read/write registers",  cmd_modbus);
+{% endif %}
+{% if has_cellular %}
+    cli_register_command("cellular","Cellular modem status",        cmd_cellular);
+{% endif %}
+{% if has_mqtt %}
+    cli_register_command("mqtt",    "MQTT operations",              cmd_mqtt);
+{% endif %}
+{% if has_fota_receive %}
+    cli_register_command("fota",    "FOTA firmware update (recv/ymodem)", cmd_fota);
+{% endif %}
+{% if has_temp_sensor %}
+    cli_register_command("sysinfo", "System info (temp/RAM/flash)", cmd_sysinfo);
+{% endif %}
+
+    /* Register same commands with hw2c_cli for dispatch */
+    hw2c_cli_register_static(&cli_inst, _hw2c_commands,
+                             (uint16_t)HW2C_CMD_COUNT);
+
+    /* Update help text to point to hw2c_cli's built-in help */
+    (void)i;  /* suppress unused if no conditional blocks above */
+}
+
+/* ==================================================================
+ *  cli_init  —  set up NVIC and start interrupt-driven RX
+ * ================================================================== */
+
+void cli_init(void *huart)
+{
+    cli_huart = (UART_HandleTypeDef *)huart;
+
+    /* LwRB ring buffer for ISR → task byte delivery */
+    lwrb_init(&cli_ringbuf, cli_ringbuf_data, CLI_RINGBUF_SIZE);
+
+    /* hw2c_cli engine — handles all interactive terminal logic */
+    cli_inst.line_buf  = cli_line_buf;
+    cli_inst.line_size = sizeof(cli_line_buf);
+    cli_inst.putc      = cli_uart_putc;
+    cli_inst.prompt    = cli_prompt;
+    cli_inst.hist_buf  = cli_hist_buf;
+    hw2c_cli_init(&cli_inst);
+
+    cli_rx_sem = xSemaphoreCreateBinary();
+
+    /* Enable RXNE interrupt — no HAL state machine needed.
+     * cli_uart_irq_handler() handles RX in the ISR directly. */
+    SET_BIT(cli_huart->Instance->CR1, USART_CR1_RXNEIE_RXFNEIE);
+}
+
+/* ==================================================================
+ *  cli_uart_irq_handler  —  ISR: RXNE → LwRB → semaphore
+ *
+ *  Called from USART2_LPUART2_IRQHandler (stm32g0xx_it.c).
+ *  Direct register access avoids HAL_UART_IRQHandler which
+ *  pulls in DMA dependencies we don't use.
+ * ================================================================== */
+
+void cli_uart_irq_handler(void)
+{
+    /* cli_huart may be NULL if ISR fires before cli_init */
+    if (cli_huart == NULL) return;
+
+    USART_TypeDef *uart = cli_huart->Instance;
+    uint32_t isr = uart->ISR;
+
+    /* RX not empty → push byte to ring buffer, wake CLI task */
+    if (isr & USART_ISR_RXNE_RXFNE) {
+        uint8_t ch = (uint8_t)(uart->RDR & 0xFF);
+        lwrb_write(&cli_ringbuf, &ch, 1);
+        {
+            BaseType_t xHigherPriorityTaskWoken = pdFALSE;
+            xSemaphoreGiveFromISR(cli_rx_sem, &xHigherPriorityTaskWoken);
+            portYIELD_FROM_ISR(xHigherPriorityTaskWoken);
+        }
+    }
+
+    /* Clear overrun / framing / noise errors */
+    if (isr & (USART_ISR_ORE | USART_ISR_FE | USART_ISR_NE)) {
+        (void)uart->RDR;                     /* flush the byte that caused the error */
+        uart->ICR = USART_ICR_ORECF | USART_ICR_FECF | USART_ICR_NECF;
+    }
+}
+
+/* ==================================================================
+ *  cli_task  —  FreeRTOS task: bridge LwRB → hw2c_cli_input
+ *
+ *  All line editing, VT100 escape parsing, history navigation, and
+ *  tab completion are handled by hw2c_cli internally.  This task
+ *  simply drains the ring buffer and feeds bytes one at a time.
+ * ================================================================== */
+
+/* ==================================================================
+ *  RX batch dispatch — line editor vs. binary handover
+ * ================================================================== */
+
+/*
+ * 把一个 RX 批次分发给"接管者"或行编辑器。
+ *
+ * ⚠️ **必须在每个字节之前重新判断接管者，不能整批只看一次。**
+ *
+ * 一个批次里可能同时装着"装上接管者的那条命令"和"接管者要收的第一批数据"
+ * —— `fota ymodem
+` 紧跟 YMODEM 的块 0（真人操作有几百 ms 的间隔，踩不到；
+ * 脚本 / 自动化会）。整批只查一次的后果非常难查：那句命令**正常执行**了、
+ * 接管者**也装上了**，但同一批剩下的字节仍然被行编辑器吃掉 —— 现场表现是
+ * 设备回一句 `Unknown command: <二进制乱码>`、随后一个应答都不发，而
+ * `fota status` 看起来"什么都没发生过"（`fota_ymodem_begin()` 确实跑过，却
+ * 干净得没留下任何痕迹：状态仍是 IDLE、last error 仍是 0、连文件名都没有，
+ * 因为它一个块都没收到）。真机实测记录：
+ * `docs/reviews/onboard-capture-2026-09-17.txt`。
+ *
+ * 每字节多一次指针比较，代价可以忽略；接管者仍然**按批**被调用一次
+ * （见 cli_task 里"为什么按批"的说明）。
+ */
+static void cli_dispatch_rx(const uint8_t *buf, size_t len)
+{
+    size_t i = 0;
+
+    while (i < len) {
+        cli_rx_sink_t sink = cli_rx_sink;
+
+        if (sink != NULL) {
+            /* 本批余下的部分整体交给接管者后不再处理：它要么自己消化，要么在
+             * 回调内部交还（FOTA 收完 FINISH / 判失败就会）。后一种情况下这些
+             * 字节本来也不再属于它 —— 与"批次开始时接管者已存在"的语义一致。 */
+            sink(&buf[i], (uint16_t)(len - i));
+            return;
+        }
+        hw2c_cli_input(&cli_inst, (char)buf[i]);
+        i++;
+    }
+}
+
+void cli_task(void *arg)
+{
+    (void)arg;
+
+    cli_register_builtin_commands();
+
+    for (;;) {
+        /* Wait for at least one character */
+        if (xSemaphoreTake(cli_rx_sem, pdMS_TO_TICKS(100)) == pdTRUE) {
+            uint8_t batch[64];
+            size_t  got;
+
+            /* 一次性把环形缓冲里已积累的字节取出来，再决定交给谁。
+             *
+             * 为什么按批而不是逐字节：接管者（FOTA 的帧解析器）在任务上下文里
+             * 跑，逐字节进出回调会把每一帧拆成上百次调用；更实际的是，
+             * 逐字节取会在批量数据到达时让 CLI 任务与接收任务反复抢占。
+             * 批量取出后再分发，两边都只用一次调用。 */
+            got = lwrb_read(&cli_ringbuf, batch, sizeof(batch));
+
+            cli_dispatch_rx(batch, got);
+        }
+    }
+}
+
+/* ==================================================================
+ *  Binary RX handover + raw TX (used by the FOTA receiver)
+ * ================================================================== */
+
+void cli_set_rx_sink(cli_rx_sink_t sink)
+{
+    cli_rx_sink = sink;
+}
+
+uint8_t cli_rx_sink_active(void)
+{
+    return (cli_rx_sink != NULL) ? 1U : 0U;
+}
+
+void cli_write_raw(const uint8_t *data, uint16_t len)
+{
+    uint16_t i;
+
+    if (data == NULL || len == 0U) {
+        return;
+    }
+    /* 与 cli_output() 同一个 TDR 写者（log_putc → TXE 中断 drain），
+     * 所以字节级不会与日志互相撕裂；但整帧仍可能与日志文本交错，
+     * 主机侧按帧标记重新同步。 */
+    for (i = 0U; i < len; i++) {
+        log_putc((char)data[i]);
+    }
+}

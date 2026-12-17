@@ -1,0 +1,847 @@
+#ifdef TEST
+#include "mock_hal.h"
+{% if timer_events or defer_actions %}
+#include "drv_rtc.h"
+{% endif %}
+#else
+#include "FreeRTOS.h"
+#include "task.h"
+{% if has_log %}
+#include "drv_log.h"
+{% endif %}
+{% if has_temp_sensor %}
+#include "drv_temp_sensor.h"
+{% endif %}
+{% if timer_events or defer_actions %}
+#include "drv_rtc.h"
+{% endif %}
+#endif
+
+#include "statemachine.h"
+
+{% if has_led_component %}
+#include "led_component.h"
+{% endif %}
+{% if has_led and not has_led_task and not has_led_component %}
+#ifndef TEST
+#include "stm32g0xx_hal.h"
+{% for pin in pins %}
+{% if pin.label == 'LED' %}
+#define LED_GPIO_Port  GPIO{{ pin.id | pin_port }}
+#define LED_GPIO_Pin   GPIO_PIN_{{ pin.id | pin_number }}
+{% endif %}
+{% endfor %}
+#endif /* !TEST */
+{% endif %}
+
+
+
+/* ========== 自定义类型定义 / Custom Type Definitions ========== */
+{%- if behavior.types %}
+{%- for tdef in behavior.types %}
+
+{%- if tdef.struct is defined and tdef.struct %}
+#pragma pack(push, 1)
+typedef struct {
+{%- for field in tdef.struct %}
+{%- if field.fields is defined and field.fields %}
+    struct {
+{%- for nested in field.fields %}
+        {{ nested.type }} {{ nested.name }};
+{%- endfor %}
+    } {{ field.name }};
+{%- else %}
+    {{ field.type }} {{ field.name }}{% if field.array is defined and field.array %}[{{ field.array }}]{% endif %};
+{%- endif %}
+{%- endfor %}
+} {{ tdef.name }};
+#pragma pack(pop)
+
+{%- elif tdef.enum is defined and tdef.enum %}
+typedef enum {
+{%- for ev in tdef.enum %}
+    {{ ev.name }}{% if ev.value is defined %} = {{ ev.value }}{% endif %},
+{%- endfor %}
+} {{ tdef.name }};
+
+{%- elif tdef.union is defined and tdef.union %}
+typedef union {
+{%- for field in tdef.union %}
+    {{ field.type }} {{ field.name }}{% if field.array is defined and field.array %}[{{ field.array }}]{% endif %};
+{%- endfor %}
+} {{ tdef.name }};
+
+{%- elif tdef.bitfield is defined and tdef.bitfield %}
+typedef struct {
+    {%- set current_byte = namespace(used=0) %}
+{%- for bf in tdef.bitfield %}
+    uint8_t {{ bf.name }} : {{ bf.width }};
+{%- endfor %}
+} {{ tdef.name }};
+
+{%- endif %}
+{%- endfor %}
+{%- endif %}
+
+/* ========== 全局变量 ========== */
+{% for var in behavior.get('variables', []) %}
+static {{ var.type }} {{ var.name }}{% if var.array is defined and var.array %}[{{ var.array }}]{% endif %} = {{ var.initial }};
+{% endfor %}
+
+/* ========== 区域级变量 ========== */
+{% if behavior.regions %}
+{% for region in behavior.regions %}
+{% for var in region.get('variables', []) %}
+static {{ var.type }} {{ region.name }}_{{ var.name }}{% if var.array is defined and var.array %}[{{ var.array }}]{% endif %} = {{ var.initial }};
+{% endfor %}
+{% endfor %}
+{% endif %}
+
+/* ========== 状态枚举 ========== */
+{% if behavior.regions %}
+{% for region in behavior.regions %}
+{% for state in region.states %}
+#define STATE_{{ region.name }}_{{ state.name }} {{ state._enum }}
+{% if state.states %}
+{% for nested in state.states %}
+#define STATE_{{ region.name }}_{{ state.name }}_{{ nested.name }} {{ nested._enum }}
+{% endfor %}
+{% endif %}
+{% endfor %}
+{% endfor %}
+{% else %}
+{% for state in behavior.states %}
+#define STATE_{{ state.name }} {{ state._enum }}
+{% if state.states %}
+{% for nested in state.states %}
+#define STATE_{{ state.name }}_{{ nested.name }} {{ nested._enum }}
+{% endfor %}
+{% endif %}
+{% endfor %}
+{% endif %}
+
+/* ========== 当前状态变量 ========== */
+{% if behavior.regions %}
+{% for region in behavior.regions %}
+static uint32_t current_state_{{ region.name }};
+{% for state in region.states %}
+{% if state.states %}
+static uint32_t current_state_{{ region.name }}_{{ state.name }};
+{% endif %}
+{% endfor %}
+{% endfor %}
+{% else %}
+static uint32_t current_state;
+{% for state in behavior.states %}
+{% if state.states %}
+static uint32_t current_state_{{ state.name }};
+{% endif %}
+{% endfor %}
+{% endif %}
+
+/* ========== 历史状态变量 ========== */
+{% if behavior.regions %}
+{% for region in behavior.regions %}
+{% for state in region.states %}
+{% if state.states and state.history %}
+static uint32_t current_state_{{ region.name }}_{{ state.name }}_history = STATE_{{ region.name }}_{{ state.name }}_{{ state.initial_state or state.states[0].name }};
+{% endif %}
+{% endfor %}
+{% endfor %}
+{% else %}
+{% for state in behavior.states %}
+{% if state.states and state.history %}
+static uint32_t current_state_{{ state.name }}_history = STATE_{{ state.name }}_{{ state.initial_state or state.states[0].name }};
+{% endif %}
+{% endfor %}
+{% endif %}
+
+/* ========== 动作实现宏 ========== */
+{% macro action_impl(action, region_name='') -%}
+{% if action == 'toggle_led' %}
+{% if has_led_component %}
+led_toggle(0);
+{% elif has_led_task %}
+extern void led_task_notify(void);
+led_task_notify();
+{% elif has_led %}
+HAL_GPIO_TogglePin(LED_GPIO_Port, LED_GPIO_Pin);
+{% endif %}
+{% elif action.startswith('led_pattern ') %}
+{% if has_led_component %}
+{% if 'off' in action %}led_set_pattern_by_index(0, 0);
+{% elif 'fast' in action %}led_set_pattern_by_index(0, 1);
+{% elif 'slow' in action %}led_set_pattern_by_index(0, 2);
+{% elif 'fault' in action %}led_set_pattern_by_index(0, 3);
+{% endif %}
+{% elif has_led_task %}
+extern void led_task_set_pattern(uint32_t pattern);
+{% if 'off' in action %}led_task_set_pattern(0);
+{% elif 'fast' in action %}led_task_set_pattern(1);
+{% elif 'slow' in action %}led_task_set_pattern(2);
+{% elif 'fault' in action %}led_task_set_pattern(3);
+{% endif %}
+{% endif %}
+{% elif action.startswith('log ') %}
+log_info({{ action[4:] }});
+{% elif action.startswith('stop_timer ') %}
+{
+    {% set timer_name = action.split(' ')[1] %}
+    if ({{ timer_name }}_handle) {
+        RTC_TimerStop({{ timer_name }}_handle);
+        RTC_TimerDelete({{ timer_name }}_handle);
+        {{ timer_name }}_handle = NULL;
+    }
+}
+{% elif action.startswith('start_timer ') %}
+{
+    uint32_t period = {{ action.split(' ')[2] }};
+    {% set timer_name = action.split(' ')[1] %}
+    if ({{ timer_name }}_handle) {
+        RTC_TimerDelete({{ timer_name }}_handle);
+        {{ timer_name }}_handle = NULL;
+    }
+    rtc_timer_handle_t h = RTC_TimerCreate((period + 999) / 1000, RTC_TIMER_MODE_ONE_SHOT,
+                                           {{ timer_name }}_cb, NULL);
+    {{ timer_name }}_handle = h;
+    RTC_TimerStart(h);
+}
+{% elif action.startswith('set ') %}
+{
+{% set parts = action.split(' ') %}
+{% if parts[2] == 'inc' %}
+    {{ region_name }}{{ parts[1] }}++;
+{% elif parts[2] == 'dec' %}
+    {{ region_name }}{{ parts[1] }}--;
+{% else %}
+    {{ region_name }}{{ parts[1] }} = {{ parts[2] }};
+{% endif %}
+}
+{% elif action.startswith('calc ') %}
+{
+    {{ action.split(' ',1)[1] }};
+}
+{% elif action.startswith('publish_async ') %}
+{
+    event_t evt_pub = { .id = EVENT_{{ action.split(' ',1)[1] | event_name }}, .param = 0 };
+    xQueueSend(event_queue, &evt_pub, 0);
+}
+{% elif action.startswith('publish ') %}
+{
+    event_t evt_pub = { .id = EVENT_{{ action.split(' ',1)[1] | event_name }}, .param = 0 };
+    statemachine_process(&evt_pub);
+}
+{% elif action.startswith('when ') %}
+{
+    {% set parts = action.split('=>', 1) %}
+    {% if parts|length == 2 %}
+    {% set sub = parts[1].strip() %}
+    if ({{ parts[0].replace('when ', '') }}) {
+        {% if sub == 'toggle_led' %}
+        {% if has_led_component %}
+        led_toggle(0);
+        {% elif has_led_task %}
+        extern void led_task_notify(void);
+        led_task_notify();
+        {% elif has_led %}
+        HAL_GPIO_TogglePin(LED_GPIO_Port, LED_GPIO_Pin);
+        {% endif %}
+        {% elif sub.startswith('publish_async ') %}
+        {
+            event_t evt_pub = { .id = EVENT_{{ sub.split(' ',1)[1] | event_name }}, .param = 0 };
+            xQueueSend(event_queue, &evt_pub, 0);
+        }
+        {% elif sub.startswith('publish ') %}
+        {
+            event_t evt_pub = { .id = EVENT_{{ sub.split(' ',1)[1] | event_name }}, .param = 0 };
+            statemachine_process(&evt_pub);
+        }
+        {% elif sub.startswith('set ') %}
+        {
+            {% set setparts = sub.split(' ') %}
+            {% if setparts[2] == 'inc' %}
+            {{ region_name }}{{ setparts[1] }}++;
+            {% elif setparts[2] == 'dec' %}
+            {{ region_name }}{{ setparts[1] }}--;
+            {% else %}
+            {{ region_name }}{{ setparts[1] }} = {{ setparts[2] }};
+            {% endif %}
+        }
+        {% elif sub.startswith('calc ') %}
+        {
+            {{ sub.split(' ',1)[1] }};
+        }
+        {% elif sub.startswith('start_timer ') %}
+        {
+            {% set tparts = sub.split(' ') %}
+            extern void start_user_timer(const char *name, uint32_t period_ms, void (*callback)(void));
+            start_user_timer("{{ tparts[1] }}", {{ tparts[2] }}, NULL);
+        }
+        {% elif sub.startswith('stop_timer ') %}
+        {
+            {% set tparts = sub.split(' ') %}
+            extern void stop_user_timer(const char *name);
+            stop_user_timer("{{ tparts[1] }}");
+        }
+        {% elif sub.startswith('send_to ') %}
+        {
+            {% set sendparts = sub.split(' ', 2) %}
+            event_t evt_pub = { .id = EVENT_{{ sendparts[2] | event_name }}, .param = 0 };
+            xQueueSend(event_queue, &evt_pub, 0);
+        }
+        {% elif sub == 'return' %}
+        {
+            event_t evt_pub = { .id = EVENT_RETURN, .param = 0 };
+            statemachine_process(&evt_pub);
+        }
+        {% elif sub.startswith('when ') %}
+        /* nested when: {{ sub }} */
+        {{ action_impl(sub, region_name) }}
+        {% else %}
+        /* when sub-action: {{ sub }} */
+        {% endif %}
+    }
+    {% endif %}
+}
+{% elif action.startswith('send_to ') %}
+{
+    {% set parts = action.split(' ', 2) %}
+    event_t evt_pub = { .id = EVENT_{{ parts[2] | event_name }}, .param = 0 };
+    xQueueSend(event_queue, &evt_pub, 0);
+}
+{% elif action == 'shell_temp' %}
+{% if has_temp_sensor %}
+{
+    int16_t temp = temp_sensor_read_celsius();
+    log_info("Temperature: %d.%d C", (int)(temp / 10), (int)(temp % 10));
+}
+{% endif %}
+{% elif action == 'return' %}
+{
+    event_t evt_pub = { .id = EVENT_RETURN, .param = 0 };
+    statemachine_process(&evt_pub);
+}
+{% endif %}
+{%- endmacro %}
+
+/* ========== 动作列表处理宏 ========== */
+{% macro process_actions(actions) %}
+{% for action in actions %}
+{{ action_impl(action, '') }}
+{%- endfor %}
+{% endmacro %}
+
+{% macro process_actions_for_region(region_name, actions) %}
+{% for action in actions %}
+{{ action_impl(action, region_name + '_') }}
+{%- endfor %}
+{% endmacro %}
+
+/* ========== 用户定时器 + 状态超时定时器的句柄与回调 ========== */
+{% for t in user_timer_actions %}
+static rtc_timer_handle_t {{ t.timer_name }}_handle = NULL;
+static void {{ t.timer_name }}_cb(void *arg) {
+    event_t evt = { .id = EVENT_TIMER_EXPIRED_{{ t.timer_name }}, .param = 0 };
+    xQueueSend(event_queue, &evt, 0);
+}
+{% endfor %}
+
+/* ========== 延迟动作定时器回调 ========== */
+{% for d in defer_actions %}
+static rtc_timer_handle_t {{ d.timer_name }}_handle = NULL;
+static void {{ d.timer_name }}_cb(void *arg) {
+{{ action_impl(d.sub_action, '') | indent(4, true) }}
+}
+{% endfor %}
+
+/* ========== 初始化 ========== */
+void statemachine_init(void) {
+{% if behavior.regions %}
+{% for region in behavior.regions %}
+    current_state_{{ region.name }} = STATE_{{ region.name }}_{{ region.initial_state }};
+{% for state in region.states %}
+{% if state.states %}
+{% if state.history %}
+    current_state_{{ region.name }}_{{ state.name }} = current_state_{{ region.name }}_{{ state.name }}_history;
+{% else %}
+    current_state_{{ region.name }}_{{ state.name }} = STATE_{{ region.name }}_{{ state.name }}_{{ state.initial_state or state.states[0].name }};
+{% endif %}
+{% endif %}
+{% endfor %}
+{% for var in region.get('variables', []) %}
+    {{ region.name }}_{{ var.name }} = {{ var.initial }};
+{% endfor %}
+    /* 执行初始状态的进入动作并启动时间序列 */
+{% for state in region.states %}
+{% if state.name == region.initial_state %}
+{% if state.on_entry %}
+{{ process_actions_for_region(region.name, state.on_entry) | indent(4, true) }}
+{% endif %}
+{% if state.after %}
+    {
+        uint32_t period = {{ state.after }};
+        rtc_timer_handle_t h = RTC_TimerCreate((period + 999) / 1000, RTC_TIMER_MODE_ONE_SHOT,
+                                               {{ region.name }}_{{ state.name }}_timeout_cb, NULL);
+        {{ region.name }}_{{ state.name }}_timeout_handle = h;
+        RTC_TimerStart(h);
+    }
+{% endif %}
+{% endif %}
+{% endfor %}
+{% endfor %}
+{% else %}
+    current_state = STATE_{{ behavior.initial_state }};
+{% for state in behavior.states %}
+{% if state.states %}
+{% if state.history %}
+    current_state_{{ state.name }} = current_state_{{ state.name }}_history;
+{% else %}
+    current_state_{{ state.name }} = STATE_{{ state.name }}_{{ state.initial_state or state.states[0].name }};
+{% endif %}
+{% endif %}
+{% endfor %}
+{% for var in behavior.get('variables', []) %}
+    {{ var.name }} = {{ var.initial }};
+{% endfor %}
+    /* 执行初始状态的进入动作并启动时间序列 */
+{% for state in behavior.states %}
+{% if state.name == behavior.initial_state %}
+{% if state.on_entry %}
+{{ process_actions(state.on_entry) | indent(4, true) }}
+{% endif %}
+{% if state.after %}
+    {
+        uint32_t period = {{ state.after }};
+        rtc_timer_handle_t h = RTC_TimerCreate((period + 999) / 1000, RTC_TIMER_MODE_ONE_SHOT,
+                                               {{ state.name }}_timeout_cb, NULL);
+        {{ state.name }}_timeout_handle = h;
+        RTC_TimerStart(h);
+    }
+{% endif %}
+{% endif %}
+{% endfor %}
+{% endif %}
+}
+
+/* ========== 事件处理 ========== */
+void statemachine_process(event_t *evt) {
+{% if behavior.regions %}
+    /* 并行区域：每个区域独立处理事件 */
+{% for region in behavior.regions %}
+    {
+        uint32_t *p_curr = &current_state_{{ region.name }};
+        switch (*p_curr) {
+{% for state in region.states %}
+        case STATE_{{ region.name }}_{{ state.name }}:
+{% if state.states %}
+            /* 嵌套子状态优先 */
+            {
+                int handled = 0;
+                uint32_t *p_nested = &current_state_{{ region.name }}_{{ state.name }};
+                switch (*p_nested) {
+{% for nested in state.states %}
+                case STATE_{{ region.name }}_{{ state.name }}_{{ nested.name }}:
+{% for trans in nested.transitions %}
+                    if (evt->id == EVENT_{{ trans.event | event_name }}) {
+{% if nested.on_exit %}
+{{ process_actions_for_region(region.name, nested.on_exit) | indent(24, true) }}
+{% endif %}
+                        /* 停止并删除当前子状态的超时定时器 */
+{% if nested.after %}
+                        if ({{ region.name }}_{{ state.name }}_{{ nested.name }}_timeout_handle) {
+                            RTC_TimerStop({{ region.name }}_{{ state.name }}_{{ nested.name }}_timeout_handle);
+                            RTC_TimerDelete({{ region.name }}_{{ state.name }}_{{ nested.name }}_timeout_handle);
+                            {{ region.name }}_{{ state.name }}_{{ nested.name }}_timeout_handle = NULL;
+                        }
+{% endif %}
+                        /* 停止并删除所有 defer 定时器 */
+{% for timer_name in defer_timer_names %}
+                        if ({{ timer_name }}_handle) {
+                            RTC_TimerStop({{ timer_name }}_handle);
+                            RTC_TimerDelete({{ timer_name }}_handle);
+                            {{ timer_name }}_handle = NULL;
+                        }
+{% endfor %}
+{{ process_actions_for_region(region.name, trans.actions) | indent(24, true) }}
+{% if trans.target %}
+                        *p_nested = STATE_{{ region.name }}_{{ state.name }}_{{ trans.target }};
+                        /* 执行目标子状态的进入动作并启动时间序列 */
+{% for tgt in state.states %}
+{% if tgt.name == trans.target %}
+{% if tgt.on_entry %}
+{{ process_actions_for_region(region.name, tgt.on_entry) | indent(24, true) }}
+{% endif %}
+{% if tgt.after %}
+                        {
+                            uint32_t period = {{ tgt.after }};
+                            rtc_timer_handle_t h = RTC_TimerCreate((period + 999) / 1000, RTC_TIMER_MODE_ONE_SHOT,
+                                                                   {{ region.name }}_{{ state.name }}_{{ tgt.name }}_timeout_cb, NULL);
+                            {{ region.name }}_{{ state.name }}_{{ tgt.name }}_timeout_handle = h;
+                            RTC_TimerStart(h);
+                        }
+{% endif %}
+{% endif %}
+{% endfor %}
+{% endif %}
+                        handled = 1;
+                        break;
+                    }
+{% endfor %}
+                    break;
+{% endfor %}
+                }
+                if (handled) break;
+            }
+{% endif %}
+            /* 父状态转换 */
+{% for trans in state.transitions %}
+{% if loop.first %}
+            if (
+{% else %}
+            else if (
+{% endif %}
+{% if trans.guard %}
+                ({{ trans.guard }}) &&
+{% endif %}
+                (evt->id == EVENT_{{ trans.event | event_name }})
+            ) {
+{% if state.states %}
+                /* Exit active child state before exiting parent */
+                switch (current_state_{{ region.name }}_{{ state.name }}) {
+{% for nested in state.states %}
+                case STATE_{{ region.name }}_{{ state.name }}_{{ nested.name }}:
+{% if nested.on_exit %}
+{{ process_actions_for_region(region.name, nested.on_exit) | indent(20, true) }}
+{% endif %}
+{% if nested.after %}
+                    if ({{ region.name }}_{{ state.name }}_{{ nested.name }}_timeout_handle) {
+                        RTC_TimerStop({{ region.name }}_{{ state.name }}_{{ nested.name }}_timeout_handle);
+                        RTC_TimerDelete({{ region.name }}_{{ state.name }}_{{ nested.name }}_timeout_handle);
+                        {{ region.name }}_{{ state.name }}_{{ nested.name }}_timeout_handle = NULL;
+                    }
+{% endif %}
+                    break;
+{% endfor %}
+                }
+{% endif %}
+{% if state.on_exit %}
+{{ process_actions_for_region(region.name, state.on_exit) | indent(16, true) }}
+{% endif %}
+{% if state.states and state.history %}
+                current_state_{{ region.name }}_{{ state.name }}_history = current_state_{{ region.name }}_{{ state.name }};
+{% endif %}
+                /* 停止并删除当前状态的超时定时器 */
+{% if state.after %}
+                if ({{ region.name }}_{{ state.name }}_timeout_handle) {
+                    RTC_TimerStop({{ region.name }}_{{ state.name }}_timeout_handle);
+                    RTC_TimerDelete({{ region.name }}_{{ state.name }}_timeout_handle);
+                    {{ region.name }}_{{ state.name }}_timeout_handle = NULL;
+                }
+{% endif %}
+                /* 停止并删除所有 defer 定时器 */
+{% for timer_name in defer_timer_names %}
+                if ({{ timer_name }}_handle) {
+                    RTC_TimerStop({{ timer_name }}_handle);
+                    RTC_TimerDelete({{ timer_name }}_handle);
+                    {{ timer_name }}_handle = NULL;
+                }
+{% endfor %}
+{{ process_actions_for_region(region.name, trans.actions) | indent(16, true) }}
+                *p_curr = STATE_{{ region.name }}_{{ trans.target }};
+                /* 执行目标状态的进入动作并启动时间序列 */
+{% for s in region.states %}
+{% if s.name == trans.target %}
+{% if s.on_entry %}
+{{ process_actions_for_region(region.name, s.on_entry) | indent(16, true) }}
+{% endif %}
+{% if s.after %}
+                {
+                    uint32_t period = {{ s.after }};
+                    rtc_timer_handle_t h = RTC_TimerCreate((period + 999) / 1000, RTC_TIMER_MODE_ONE_SHOT,
+                                                           {{ region.name }}_{{ s.name }}_timeout_cb, NULL);
+                    {{ region.name }}_{{ s.name }}_timeout_handle = h;
+                    RTC_TimerStart(h);
+                }
+{% endif %}
+{% if s.states %}
+                /* 若目标也是复合状态，初始化子状态（考虑历史） */
+{% if s.variables %}
+{% for var in s.variables %}
+                {{ var.name }} = {{ var.initial }};
+{% endfor %}
+{% endif %}
+{% if s.history %}
+                current_state_{{ region.name }}_{{ s.name }} = current_state_{{ region.name }}_{{ s.name }}_history;
+{% else %}
+                current_state_{{ region.name }}_{{ s.name }} = STATE_{{ region.name }}_{{ s.name }}_{{ s.initial_state or s.states[0].name }};
+{% endif %}
+                /* 执行初始子状态的进入动作并启动时间序列 */
+{% for nested in s.states %}
+{% if nested.name == (s.initial_state or s.states[0].name) %}
+{% if nested.on_entry %}
+{{ process_actions_for_region(region.name, nested.on_entry) | indent(16, true) }}
+{% endif %}
+{% if nested.after %}
+                {
+                    uint32_t period = {{ nested.after }};
+                    rtc_timer_handle_t h = RTC_TimerCreate((period + 999) / 1000, RTC_TIMER_MODE_ONE_SHOT,
+                                                           {{ region.name }}_{{ s.name }}_{{ nested.name }}_timeout_cb, NULL);
+                    {{ region.name }}_{{ s.name }}_{{ nested.name }}_timeout_handle = h;
+                    RTC_TimerStart(h);
+                }
+{% endif %}
+{% endif %}
+{% endfor %}
+{% endif %}
+{% endif %}
+{% endfor %}
+            }
+{% endfor %}
+{% if state.states %}
+            else if (evt->id == EVENT_RETURN) {
+                /* Return from compound state: exit active child first */
+                switch (current_state_{{ region.name }}_{{ state.name }}) {
+{% for nested in state.states %}
+                case STATE_{{ region.name }}_{{ state.name }}_{{ nested.name }}:
+{% if nested.on_exit %}
+{{ process_actions_for_region(region.name, nested.on_exit) | indent(20, true) }}
+{% endif %}
+{% if nested.after %}
+                    if ({{ region.name }}_{{ state.name }}_{{ nested.name }}_timeout_handle) {
+                        RTC_TimerStop({{ region.name }}_{{ state.name }}_{{ nested.name }}_timeout_handle);
+                        RTC_TimerDelete({{ region.name }}_{{ state.name }}_{{ nested.name }}_timeout_handle);
+                        {{ region.name }}_{{ state.name }}_{{ nested.name }}_timeout_handle = NULL;
+                    }
+{% endif %}
+                    break;
+{% endfor %}
+                }
+{% if state.on_exit %}
+{{ process_actions_for_region(region.name, state.on_exit) | indent(16, true) }}
+{% endif %}
+{% if state.states and state.history %}
+                current_state_{{ region.name }}_{{ state.name }}_history = current_state_{{ region.name }}_{{ state.name }};
+{% endif %}
+                *p_curr = STATE_{{ region.name }}_{{ region.initial_state }};
+{% for s in region.states %}
+{% if s.name == region.initial_state %}
+{% if s.on_entry %}
+{{ process_actions_for_region(region.name, s.on_entry) | indent(16, true) }}
+{% endif %}
+{% endif %}
+{% endfor %}
+            }
+{% endif %}
+            break;
+{% endfor %}
+        }
+    }
+{% endfor %}
+{% else %}
+    /* 单区域状态机（传统模式） */
+    switch (current_state) {
+{% for state in behavior.states %}
+    case STATE_{{ state.name }}:
+{% if state.states %}
+        {
+            int handled = 0;
+            switch (current_state_{{ state.name }}) {
+{% for nested in state.states %}
+            case STATE_{{ state.name }}_{{ nested.name }}:
+{% for trans in nested.transitions %}
+                if (evt->id == EVENT_{{ trans.event | event_name }}) {
+{% if nested.on_exit %}
+{{ process_actions(nested.on_exit) | indent(20, true) }}
+{% endif %}
+                    /* 停止并删除当前子状态的超时定时器 */
+{% if nested.after %}
+                    if ({{ state.name }}_{{ nested.name }}_timeout_handle) {
+                        RTC_TimerStop({{ state.name }}_{{ nested.name }}_timeout_handle);
+                        RTC_TimerDelete({{ state.name }}_{{ nested.name }}_timeout_handle);
+                        {{ state.name }}_{{ nested.name }}_timeout_handle = NULL;
+                    }
+{% endif %}
+                    /* 停止并删除所有 defer 定时器 */
+{% for timer_name in defer_timer_names %}
+                    if ({{ timer_name }}_handle) {
+                        RTC_TimerStop({{ timer_name }}_handle);
+                        RTC_TimerDelete({{ timer_name }}_handle);
+                        {{ timer_name }}_handle = NULL;
+                    }
+{% endfor %}
+{{ process_actions(trans.actions) | indent(20, true) }}
+{% if trans.target %}
+                    current_state_{{ state.name }} = STATE_{{ state.name }}_{{ trans.target }};
+                    /* 执行目标子状态的进入动作并启动时间序列 */
+{% for tgt in state.states %}
+{% if tgt.name == trans.target %}
+{% if tgt.on_entry %}
+{{ process_actions(tgt.on_entry) | indent(20, true) }}
+{% endif %}
+{% if tgt.after %}
+                    {
+                        uint32_t period = {{ tgt.after }};
+                        rtc_timer_handle_t h = RTC_TimerCreate((period + 999) / 1000, RTC_TIMER_MODE_ONE_SHOT,
+                                                               {{ state.name }}_{{ tgt.name }}_timeout_cb, NULL);
+                        {{ state.name }}_{{ tgt.name }}_timeout_handle = h;
+                        RTC_TimerStart(h);
+                    }
+{% endif %}
+{% endif %}
+{% endfor %}
+{% endif %}
+                    handled = 1;
+                    break;
+                }
+{% endfor %}
+                break;
+{% endfor %}
+            }
+            if (handled) break;
+        }
+{% endif %}
+{% for trans in state.transitions %}
+{% if loop.first %}
+        if (
+{% else %}
+        else if (
+{% endif %}
+{% if trans.guard %}
+            ({{ trans.guard }}) &&
+{% endif %}
+            (evt->id == EVENT_{{ trans.event | event_name }})
+        ) {
+{% if state.states %}
+        /* Exit active child state before exiting parent */
+        switch (current_state_{{ state.name }}) {
+{% for nested in state.states %}
+        case STATE_{{ state.name }}_{{ nested.name }}:
+{% if nested.on_exit %}
+{{ process_actions(nested.on_exit) | indent(12, true) }}
+{% endif %}
+{% if nested.after %}
+            if ({{ state.name }}_{{ nested.name }}_timeout_handle) {
+                RTC_TimerStop({{ state.name }}_{{ nested.name }}_timeout_handle);
+                RTC_TimerDelete({{ state.name }}_{{ nested.name }}_timeout_handle);
+                {{ state.name }}_{{ nested.name }}_timeout_handle = NULL;
+            }
+{% endif %}
+            break;
+{% endfor %}
+        }
+{% endif %}
+{% if state.on_exit %}
+{{ process_actions(state.on_exit) | indent(12, true) }}
+{% endif %}
+{% if state.states and state.history %}
+            current_state_{{ state.name }}_history = current_state_{{ state.name }};
+{% endif %}
+            /* 停止并删除当前状态的超时定时器 */
+{% if state.after %}
+            if ({{ state.name }}_timeout_handle) {
+                RTC_TimerStop({{ state.name }}_timeout_handle);
+                RTC_TimerDelete({{ state.name }}_timeout_handle);
+                {{ state.name }}_timeout_handle = NULL;
+            }
+{% endif %}
+            /* 停止并删除所有 defer 定时器 */
+{% for timer_name in defer_timer_names %}
+            if ({{ timer_name }}_handle) {
+                RTC_TimerStop({{ timer_name }}_handle);
+                RTC_TimerDelete({{ timer_name }}_handle);
+                {{ timer_name }}_handle = NULL;
+            }
+{% endfor %}
+{{ process_actions(trans.actions) | indent(12, true) }}
+{% if trans.target %}
+            current_state = STATE_{{ trans.target }};
+            /* 执行目标状态的进入动作并启动时间序列 */
+{% for s in behavior.states %}
+{% if s.name == trans.target %}
+{% if s.on_entry %}
+{{ process_actions(s.on_entry) | indent(12, true) }}
+{% endif %}
+{% if s.after %}
+            {
+                uint32_t period = {{ s.after }};
+                rtc_timer_handle_t h = RTC_TimerCreate((period + 999) / 1000, RTC_TIMER_MODE_ONE_SHOT,
+                                                       {{ s.name }}_timeout_cb, NULL);
+                {{ s.name }}_timeout_handle = h;
+                RTC_TimerStart(h);
+            }
+{% endif %}
+{% if s.states %}
+            /* 若目标也是复合状态，初始化子状态（考虑历史） */
+{% if s.variables %}
+{% for var in s.variables %}
+            {{ var.name }} = {{ var.initial }};
+{% endfor %}
+{% endif %}
+{% if s.history %}
+            current_state_{{ s.name }} = current_state_{{ s.name }}_history;
+{% else %}
+            current_state_{{ s.name }} = STATE_{{ s.name }}_{{ s.initial_state or s.states[0].name }};
+{% endif %}
+            /* 执行初始子状态的进入动作并启动时间序列 */
+{% for nested in s.states %}
+{% if nested.name == (s.initial_state or s.states[0].name) %}
+{% if nested.on_entry %}
+{{ process_actions(nested.on_entry) | indent(12, true) }}
+{% endif %}
+{% if nested.after %}
+            {
+                uint32_t period = {{ nested.after }};
+                rtc_timer_handle_t h = RTC_TimerCreate((period + 999) / 1000, RTC_TIMER_MODE_ONE_SHOT,
+                                                       {{ s.name }}_{{ nested.name }}_timeout_cb, NULL);
+                {{ s.name }}_{{ nested.name }}_timeout_handle = h;
+                RTC_TimerStart(h);
+            }
+{% endif %}
+{% endif %}
+{% endfor %}
+{% endif %}
+{% endif %}
+{% endfor %}
+{% endif %}
+        }
+{% endfor %}
+{% if state.states %}
+        else if (evt->id == EVENT_RETURN) {
+            /* Return from compound state: exit active child first */
+            switch (current_state_{{ state.name }}) {
+{% for nested in state.states %}
+            case STATE_{{ state.name }}_{{ nested.name }}:
+{% if nested.on_exit %}
+{{ process_actions(nested.on_exit) | indent(16, true) }}
+{% endif %}
+{% if nested.after %}
+                if ({{ state.name }}_{{ nested.name }}_timeout_handle) {
+                    RTC_TimerStop({{ state.name }}_{{ nested.name }}_timeout_handle);
+                    RTC_TimerDelete({{ state.name }}_{{ nested.name }}_timeout_handle);
+                    {{ state.name }}_{{ nested.name }}_timeout_handle = NULL;
+                }
+{% endif %}
+                break;
+{% endfor %}
+            }
+{% if state.on_exit %}
+{{ process_actions(state.on_exit) | indent(12, true) }}
+{% endif %}
+{% if state.states and state.history %}
+            current_state_{{ state.name }}_history = current_state_{{ state.name }};
+{% endif %}
+            current_state = STATE_{{ behavior.initial_state }};
+{% for s in behavior.states %}
+{% if s.name == behavior.initial_state %}
+{% if s.on_entry %}
+{{ process_actions(s.on_entry) | indent(12, true) }}
+{% endif %}
+{% endif %}
+{% endfor %}
+        }
+{% endif %}
+        break;
+{% endfor %}
+    }
+{% endif %}
+}

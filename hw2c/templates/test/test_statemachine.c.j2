@@ -1,0 +1,145 @@
+#include "unity.h"
+#include "mock_hal.h"
+#include <string.h>
+#include <stdio.h>
+
+/* Test stubs */
+void log_info(const char *fmt, ...) { (void)fmt; }
+int16_t temp_sensor_read_celsius(void) { return 250; }
+void led_set_pattern_by_index(uint32_t index, uint32_t pattern) { (void)index; (void)pattern; }
+
+typedef void * rtc_timer_handle_t;
+typedef void (*rtc_timer_cb_t)(void *arg);
+#define RTC_TIMER_MODE_ONE_SHOT          0
+#define RTC_TIMER_MODE_PERIODIC_SEC      1
+#define RTC_TIMER_MODE_PERIODIC_MINUTE   2
+#define RTC_TIMER_MODE_PERIODIC_HOUR     3
+#define RTC_TIMER_MODE_PERIODIC_DAY      4
+
+rtc_timer_handle_t RTC_TimerCreate(uint32_t period_sec, uint8_t mode, rtc_timer_cb_t callback, void *arg) {
+    (void)period_sec; (void)mode; (void)callback; (void)arg;
+    return (rtc_timer_handle_t)1;
+}
+void RTC_TimerStart(rtc_timer_handle_t handle) { (void)handle; }
+void RTC_TimerStop(rtc_timer_handle_t handle) { (void)handle; }
+void RTC_TimerDelete(rtc_timer_handle_t handle) { (void)handle; }
+void RTC_ProcessTimers(void) {}
+
+#include "../src/statemachine.c"
+
+static int led_notify_count = 0;
+void led_task_notify(void) {
+    led_notify_count++;
+}
+
+void setUp(void) {
+    led_notify_count = 0;
+    statemachine_init();
+}
+
+void tearDown(void) {}
+
+{#
+  Compute all expected toggle_led counts from the behavior context.
+  Uses Jinja2 namespace() objects for mutable variables inside loops.
+#}
+{%- set ns = namespace(init_entry=0, transitions=[]) -%}
+{%- set initial_name = behavior.initial_state -%}
+
+{# Find initial state and count its on_entry toggle_led calls #}
+{%- for s in behavior.states -%}
+{%-     if s.name == initial_name -%}
+{%-         for a in (s.get('on_entry') or []) -%}
+{%-             if a == 'toggle_led' %}{% set ns.init_entry = ns.init_entry + 1 %}{% endif -%}
+{%-         endfor -%}
+{%-     endif -%}
+{%- endfor -%}
+
+{# Collect all transitions with their metadata #}
+{%- for s in behavior.states -%}
+{%-     if s.transitions -%}
+{%-         for t in s.transitions -%}
+{%-             set trans_actions = t.get('actions') or [] -%}
+{%-             set fwd_toggle = namespace(val=0) -%}
+{%-             for a in trans_actions -%}
+{%-                 if a == 'toggle_led' %}{% set fwd_toggle.val = fwd_toggle.val + 1 %}{% endif -%}
+{%-             endfor -%}
+{# Find target state and count its on_entry toggle_led #}
+{%-             set tgt_entry_toggle = namespace(val=0) -%}
+{%-             for ts in behavior.states -%}
+{%-                 if ts.name == t.target -%}
+{%-                     for a in (ts.get('on_entry') or []) -%}
+{%-                         if a == 'toggle_led' %}{% set tgt_entry_toggle.val = tgt_entry_toggle.val + 1 %}{% endif -%}
+{%-                     endfor -%}
+{%-                 endif -%}
+{%-             endfor -%}
+{%-             set _ = ns.transitions.append({
+                    'state': s.name,
+                    'event': t.event,
+                    'target': t.target,
+                    'fwd_toggle': fwd_toggle.val,
+                    'tgt_entry_toggle': tgt_entry_toggle.val
+                }) -%}
+{%-         endfor -%}
+{%-     endif -%}
+{%- endfor -%}
+
+{# Compute expected totals and back-transitions for each test case #}
+{%- for tr in ns.transitions -%}
+{%-     set _ = tr.update({'expected': ns.init_entry + tr.fwd_toggle + tr.tgt_entry_toggle}) -%}
+{%-     for back in ns.transitions -%}
+{%-         if back.state == tr.target and back.target == initial_name -%}
+{%-             set _ = tr.update({'back_event': back.event, 'back_toggle': back.fwd_toggle + ns.init_entry}) -%}
+{%-         endif -%}
+{%-     endfor -%}
+{%- endfor -%}
+
+void test_initial_state_actions(void) {
+    TEST_ASSERT_EQUAL({{ ns.init_entry }}, led_notify_count);
+}
+
+{% for tr in ns.transitions %}{% if tr.state == initial_name %}
+void test_{{ tr.state }}_to_{{ tr.target }}_on_{{ tr.event }}(void) {
+    event_t evt = { .id = EVENT_{{ tr.event | event_name }} };
+    statemachine_process(&evt);
+    TEST_ASSERT_EQUAL({{ tr.expected }}, led_notify_count);
+}
+{% endif %}{% endfor %}
+
+{% for tr in ns.transitions %}{% if tr.back_event is defined and tr.state != tr.target %}
+void test_{{ tr.target }}_to_{{ initial_name }}_on_{{ tr.back_event }}(void) {
+    event_t evt_fwd = { .id = EVENT_{{ tr.event | event_name }} };
+    statemachine_process(&evt_fwd);
+    led_notify_count = 0;
+    event_t evt_back = { .id = EVENT_{{ tr.back_event | event_name }} };
+    statemachine_process(&evt_back);
+    TEST_ASSERT_EQUAL({{ tr.back_toggle }}, led_notify_count);
+}
+{% endif %}{% endfor %}
+
+{% for tr in ns.transitions %}{% if tr.back_event is defined and tr.state != tr.target %}
+void test_roundtrip_cycle_{{ tr.event | event_name }}(void) {
+    for (int i = 0; i < 4; i++) {
+        event_t evt_fwd = { .id = EVENT_{{ tr.event | event_name }} };
+        statemachine_process(&evt_fwd);
+        event_t evt_back = { .id = EVENT_{{ tr.back_event | event_name }} };
+        statemachine_process(&evt_back);
+    }
+    TEST_ASSERT_EQUAL({{ 4 * (tr.expected - ns.init_entry + tr.back_toggle) }}, led_notify_count);
+}
+{% endif %}{% endfor %}
+
+int main(void) {
+    UNITY_BEGIN();
+    RUN_TEST(test_initial_state_actions);
+{% for tr in ns.transitions %}
+    RUN_TEST(test_{{ tr.state }}_to_{{ tr.target }}_on_{{ tr.event }});
+{% endfor %}
+{% for tr in ns.transitions %}{% if tr.back_event is defined and tr.state != tr.target %}
+    RUN_TEST(test_{{ tr.target }}_to_{{ initial_name }}_on_{{ tr.back_event }});
+{% endif %}{% endfor %}
+{% for tr in ns.transitions %}{% if tr.back_event is defined and tr.state != tr.target %}
+    RUN_TEST(test_roundtrip_cycle_{{ tr.event | event_name }});
+{% endif %}{% endfor %}
+    return UNITY_END();
+}

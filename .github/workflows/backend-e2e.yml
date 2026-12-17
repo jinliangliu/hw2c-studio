@@ -18,15 +18,8 @@ jobs:
         working-directory: .
 
     steps:
-      - name: Checkout HW2C Studio
+      - name: Checkout HW2C Studio (hw2c engine is vendored under hw2c/)
         uses: actions/checkout@v4
-
-      - name: Checkout hw2c core
-        uses: actions/checkout@v4
-        with:
-          repository: jinliangliu/hw2c
-          path: hw2c
-          submodules: recursive
 
       - name: Setup Python
         uses: actions/setup-python@v5

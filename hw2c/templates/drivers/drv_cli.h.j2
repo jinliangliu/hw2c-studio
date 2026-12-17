@@ -1,0 +1,166 @@
+{#
+    drv_cli.h.j2 - CLI debug shell driver header
+    Powered by hw2c_cli (hw2c project native CLI engine).
+    Public API kept stable for backward compatibility.
+#}
+
+#ifndef DRV_{{ peripheral.name | upper }}_H
+#define DRV_{{ peripheral.name | upper }}_H
+
+#include <stdint.h>
+#include <stddef.h>
+
+/* ---- User-configurable constants ---- */
+
+/** Maximum number of registered commands */
+#define CLI_MAX_COMMANDS               32
+
+/** Maximum command line length in bytes (including '\0') */
+#define CLI_MAX_CMD_LEN               128
+
+/** Input ring buffer size */
+#define CLI_RINGBUF_SIZE              256
+
+/** Maximum argument count per command */
+#define CLI_MAX_ARGS                   10
+
+/** Default prompt string */
+#define CLI_PROMPT_DEFAULT             "> "
+
+/* hw2c_cli compile-time configuration — must precede the include,
+ * and must be defined AFTER CLI_* constants above */
+#define HW2C_CLI_CFG_MAX_ARGS           CLI_MAX_ARGS
+#define HW2C_CLI_CFG_MAX_CMD_LEN        CLI_MAX_CMD_LEN
+#define HW2C_CLI_CFG_HISTORY            1
+#define HW2C_CLI_CFG_HISTORY_DEPTH      8
+#define HW2C_CLI_CFG_TAB_COMPLETION     1
+#define HW2C_CLI_CFG_THREAD_SAFE        0   /* ISR/task sync via LwRB */
+#define HW2C_CLI_CFG_DYN_CMD            0   /* static table only      */
+#define HW2C_CLI_CFG_NO_ESCAPE          1   /* no VT100 on serial     */
+
+#include "hw2c_cli.h"
+
+/* ---- Public types ---- */
+
+/** Formatted output callback — same signature as cli_output */
+typedef void (*cli_output_fn)(const char *fmt, ...);
+
+/**
+ * @brief  Command handler callback.
+ *
+ *          When hw2c_cli dispatches a command, it calls this handler
+ *          with the parsed arguments and cli_output as the output
+ *          function.  This is the legacy signature retained for
+ *          backward compatibility — all built-in handlers use it.
+ *
+ * @param  argc  Argument count (argv[0] is the command name)
+ * @param  argv  Parsed token array, null-terminated.
+ * @param  out   Formatted output function (maps to cli_output)
+ */
+typedef void (*cli_cmd_handler_t)(int argc, char *argv[],
+                                  cli_output_fn out);
+
+/** Registered command descriptor */
+typedef struct {
+    const char         *name;
+    const char         *help;
+    cli_cmd_handler_t   handler;
+} cli_command_t;
+
+/* ---- Public API ---- */
+
+/**
+ * @brief  Initialise CLI subsystem (hw2c_cli + LwRB ring buffer +
+ *         UART interrupt-driven RX).
+ * @param  huart  Pointer to initialised UART_HandleTypeDef.
+ */
+void cli_init(void *huart);
+
+/**
+ * @brief  Register a command at runtime.
+ * @param  name     Command name (case-sensitive).
+ * @param  help     One-line help text.
+ * @param  handler  Handler function.
+ */
+void cli_register_command(const char *name, const char *help,
+                          cli_cmd_handler_t handler);
+
+/**
+ * @brief  FreeRTOS task entry point for the CLI shell.
+ *
+ *          Blocks on cli_rx_sem, drains the LwRB ring buffer, and
+ *          feeds each byte into hw2c_cli_input().  hw2c_cli handles
+ *          line editing, VT100 escape sequences, history navigation,
+ *          and tab completion.  When CR is pressed, the registered
+ *          command handler is invoked via a thin wrapper.
+ *
+ * @param  arg  Unused (required by FreeRTOS TaskFunction_t).
+ */
+void cli_task(void *arg);
+
+/* ---- 二进制接收侧接管（FOTA 用） ----------------------------------------
+ *
+ * 为什么需要这一层：这个仓库里 **UART 的字节流只有一个消费者** ——
+ * `cli_task()` 从 LwRB 里取字节喂给行编辑器。FOTA 接收侧若自己去抢
+ * RXNE 中断，就会与 CLI 争同一个字节（历史上 `drv_fota.c` 正是凭空假设了
+ * `UART_StartRx_IT()` 这类不存在的接口，见规划 §1.2）。
+ *
+ * 所以改成**显式移交**：CLI 命令 `fota recv` 把 sink 装上去，FOTA 处理完
+ * FINISH（或空闲超时）再卸下来。同一时刻只有一个消费者，没有竞态，
+ * 也无需为 FOTA 引入临界区。
+ *
+ * 回调在 **cli_task 上下文**里被调用（不是 ISR），因此 sink 内部可以
+ * 安全地做 Flash 编程之外的任何事 —— 但**仍不得阻塞**：它是 CLI 任务的
+ * 唯一执行流，阻塞会把 CLI 一起卡住。
+ *
+ * @param  data  收到的字节（可能多于 1 字节，取决于环形缓冲里已积累多少）
+ * @param  len   字节数，非 0
+ */
+typedef void (*cli_rx_sink_t)(const uint8_t *data, uint16_t len);
+
+/**
+ * @brief  接管 / 交还 CLI 的 UART 接收字节流。
+ * @param  sink  NULL 表示交还行编辑器；非 NULL 表示自此所有收到的字节
+ *               都送给该回调，行编辑器看不到。
+ * @note   允许在 sink 的回调内部再次调用（FOTA 处理完 FINISH 就是这样交还的）。
+ */
+void cli_set_rx_sink(cli_rx_sink_t sink);
+
+/**
+ * @brief  当前是否处于"接收侧接管"状态。
+ * @return 非 0 表示字节流正被 sink 消费（行编辑器被旁路）。
+ */
+uint8_t cli_rx_sink_active(void);
+
+/**
+ * @brief  原样写出一段**二进制**字节（ACQ/NAK 这类协议帧，不做格式化）。
+ *
+ *         走与 `cli_output()` 相同的 TX 通道（`log_putc()` + TXE 中断），
+ *         因此与日志流共享同一个 TDR 写者，不会产生字节级竞态。
+ *         ⚠️ 但也因此**可能与并发的日志文本交错**：主机侧解析必须能在
+ *         噪声中重新同步（扫描帧标记），这一点写进了规划 §10 与 L5 用例。
+ *
+ * @param  data  待发送字节
+ * @param  len   字节数
+ */
+void cli_write_raw(const uint8_t *data, uint16_t len);
+
+/**
+ * @brief  Formatted output to the CLI UART.
+ *
+ *          Uses a stack-local 128-byte buffer (vsnprintf) and
+ *          transmits each byte via blocking HAL_UART_Transmit.
+ *          Safe to call from command handlers but NOT from ISR
+ *          (blocking HAL calls).
+ *
+ * @param  fmt  printf-style format string.
+ * @param  ...  Format arguments.
+ */
+void cli_output(const char *fmt, ...);
+
+/** Register built-in commands at boot. Called automatically from
+ *  cli_task(), but exposed for unit tests that need command
+ *  registration without starting the task loop. */
+void cli_register_builtin_commands(void);
+
+#endif /* DRV_{{ peripheral.name | upper }}_H */

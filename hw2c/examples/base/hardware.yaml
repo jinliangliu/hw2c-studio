@@ -1,0 +1,105 @@
+# ============================================================
+# hw2c minimal system unit — hardware description layer
+#
+# The smallest viable hw2c-generated project. Every generated
+# firmware starts with this baseline:
+#
+#   MCU        STM32G0B1RET6 @ 16 MHz (HSI)
+#   Shell      USART2 (PA2/PA3) — CLI + log output @ 115200 baud
+#   RTC        LSE 32.768 kHz — 1 s periodic wakeup
+#   SysTick    TIM14 — 1 kHz FreeRTOS timebase (auto)
+# ============================================================
+
+mcu:
+  part: STM32G0B1RET6
+  clock_source: HSI             # HSI or HSE
+  clock_freq_hz: 16000000       # oscillator frequency in Hz
+  core_clock_mhz: 16            # SYSCLK = clock_freq / 1e6
+  hse_freq: 8000000             # HSE frequency (used if clock_source=HSE)
+
+pins:
+  # Indicator LED — startup heartbeat + user controllable via CLI
+  - id: PC0
+    function: GPIO_Output
+    label: "LED"
+    active_level: low
+
+  # Button — EXTI both-edge input (press + release)
+  - id: PC13
+    function: GPIO_Input
+    label: "BUTTON"
+    pull: up
+    exti:
+      enable: true
+      trigger: both
+
+  # Shell UART — debug CLI + log output (ST-Link virtual COM port)
+  - id: PA2
+    function: USART2_TX
+    af: 1
+  - id: PA3
+    function: USART2_RX
+    af: 1
+
+peripherals:
+  # Serial transport for the shell
+  - name: usart2
+    type: UART_Serial
+    instance: USART2
+    interface: uart
+    extra:
+      baudrate: 115200
+
+  # CLI interactive shell (registers commands, prints logs)
+  - name: shell
+    type: Internal_CLI
+    uart: usart2
+    extra:
+      prompt: "hw2c> "
+
+  # RTC (LSE) — 1 s periodic wakeup, timer service for state machines
+  - name: rtc
+    type: Internal_RTC
+    bus: RTC
+    extra:
+      clock_source: LSE
+      wakeup_interval_ms: 1000      # 1 second wakeup tick
+      initial_time: "2026-07-29 22:07:00"
+      # 10 timers: built-in minute/hour periodic + 8 alarms below
+      alarms:
+        - type: periodic_sec
+          period_s: 1               # 1-second periodic tick
+          event: TICK_1S
+        - type: periodic_sec
+          period_s: 15              # 15-second periodic tick
+          event: TICK_15S
+        - type: periodic_sec
+          period_s: 30              # 30-second alarm for telemetry reporting
+          event: SECONDS_30
+        - type: periodic_sec
+          period_s: 120             # 2-minute periodic tick
+          event: TICK_2MIN
+        - type: periodic_sec
+          period_s: 300             # 5 minute alarm for system heartbeat
+          event: MINUTE_5
+        - type: one_shot
+          period_s: 5               # single-shot after 5 seconds
+          event: ONE_SHOT_5S
+        - type: one_shot_ms
+          delay_ms: 500             # single-shot after 500 ms (RTC SSR)
+          event: ONE_SHOT_500MS
+        - type: one_shot_ms
+          delay_ms: 2000            # single-shot after 2 seconds (RTC SSR)
+          event: ONE_SHOT_2S
+
+  # On-chip temperature sensor (ADC1 CH16) — calibrated 0.1°C reading
+  - name: temp_sensor
+    type: Internal_TempSensor
+    
+log:
+  enable: true
+  ring_buf_size: 1024
+
+sleep:
+  mode: STOP1
+  tickless: true

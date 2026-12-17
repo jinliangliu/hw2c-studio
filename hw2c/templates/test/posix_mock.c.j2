@@ -1,0 +1,770 @@
+/**
+ * @file  posix_mock.c
+ * @brief Mock implementations of POSIX driver interfaces for SIL testing
+ *
+ * Auto-generated — do not edit manually.
+ */
+
+#include "posix_mock.h"
+{% if has_i2c %}
+#include "i2c_api.h"
+{% endif %}
+{% if has_spi %}
+#include "spi_api.h"
+{% endif %}
+#include <string.h>
+
+/* ---- UART mock ---- */
+
+struct uart_mock {
+    char     name[16];
+    uint8_t  rx_buf[MAX_UART_RX_BUF];
+    uint32_t rx_len;
+    uint32_t rx_pos;
+    uint8_t  tx_buf[MAX_UART_TX_BUF];
+    uint32_t tx_len;
+    bool     is_open;
+};
+
+static struct uart_mock g_uart_mocks[MAX_UART_DEVS];
+
+uart_handle_t uart_open(const char *name, const uart_cfg_t *cfg)
+{
+    (void)cfg;
+    if (name == NULL) return NULL;
+    for (int i = 0; i < MAX_UART_DEVS; i++) {
+        if (!g_uart_mocks[i].is_open) {
+            strncpy(g_uart_mocks[i].name, name, sizeof(g_uart_mocks[i].name) - 1);
+            g_uart_mocks[i].rx_len = 0;
+            g_uart_mocks[i].rx_pos = 0;
+            g_uart_mocks[i].tx_len = 0;
+            g_uart_mocks[i].is_open = true;
+            return (uart_handle_t)&g_uart_mocks[i];
+        }
+    }
+    return NULL;
+}
+
+int32_t uart_read(uart_handle_t h, uint8_t *buf, uint32_t len, uint32_t timeout_ms)
+{
+    (void)timeout_ms;
+    if (h == NULL || buf == NULL || len == 0) return -1;
+    struct uart_mock *m = (struct uart_mock *)h;
+    if (m->rx_pos >= m->rx_len) return 0;  /* no data */
+    uint32_t avail = m->rx_len - m->rx_pos;
+    uint32_t n = (avail < len) ? avail : len;
+    memcpy(buf, m->rx_buf + m->rx_pos, n);
+    m->rx_pos += n;
+    return (int32_t)n;
+}
+
+int32_t uart_write(uart_handle_t h, const uint8_t *buf, uint32_t len)
+{
+    if (h == NULL || buf == NULL || len == 0) return -1;
+    struct uart_mock *m = (struct uart_mock *)h;
+    uint32_t space = MAX_UART_TX_BUF - m->tx_len;
+    uint32_t n = (len < space) ? len : space;
+    memcpy(m->tx_buf + m->tx_len, buf, n);
+    m->tx_len += n;
+    return (int32_t)n;
+}
+
+int32_t uart_ioctl(uart_handle_t h, uint32_t cmd, void *arg)
+{
+    (void)h; (void)cmd; (void)arg;
+    return 0;
+}
+
+void uart_close(uart_handle_t h)
+{
+    if (h == NULL) return;
+    struct uart_mock *m = (struct uart_mock *)h;
+    m->is_open = false;
+}
+
+void uart_mock_inject_rx(const char *name, const uint8_t *data, uint32_t len)
+{
+    for (int i = 0; i < MAX_UART_DEVS; i++) {
+        if (g_uart_mocks[i].is_open && strcmp(g_uart_mocks[i].name, name) == 0) {
+            uint32_t space = MAX_UART_RX_BUF - g_uart_mocks[i].rx_len;
+            uint32_t n = (len < space) ? len : space;
+            memcpy(g_uart_mocks[i].rx_buf + g_uart_mocks[i].rx_len, data, n);
+            g_uart_mocks[i].rx_len += n;
+            return;
+        }
+    }
+}
+
+uint32_t uart_mock_get_tx(const char *name, uint8_t *buf, uint32_t max_len)
+{
+    for (int i = 0; i < MAX_UART_DEVS; i++) {
+        if (g_uart_mocks[i].is_open && strcmp(g_uart_mocks[i].name, name) == 0) {
+            uint32_t n = (g_uart_mocks[i].tx_len < max_len) ? g_uart_mocks[i].tx_len : max_len;
+            memcpy(buf, g_uart_mocks[i].tx_buf, n);
+            return n;
+        }
+    }
+    return 0;
+}
+
+void uart_mock_reset_all(void)
+{
+    memset(g_uart_mocks, 0, sizeof(g_uart_mocks));
+}
+
+
+/* ---- GPIO mock ---- */
+
+struct gpio_mock {
+    char    name[16];
+    uint8_t level;
+    bool    is_open;
+};
+
+static struct gpio_mock g_gpio_mocks[MAX_GPIO_DEVS];
+
+gpio_handle_t gpio_open(const char *name, const gpio_cfg_t *cfg)
+{
+    (void)cfg;
+    if (name == NULL) return NULL;
+    for (int i = 0; i < MAX_GPIO_DEVS; i++) {
+        if (!g_gpio_mocks[i].is_open) {
+            strncpy(g_gpio_mocks[i].name, name, sizeof(g_gpio_mocks[i].name) - 1);
+            g_gpio_mocks[i].level = 0;
+            g_gpio_mocks[i].is_open = true;
+            return (gpio_handle_t)&g_gpio_mocks[i];
+        }
+    }
+    return NULL;
+}
+
+int32_t gpio_read(gpio_handle_t h, uint8_t *level)
+{
+    if (h == NULL || level == NULL) return -1;
+    *level = ((struct gpio_mock *)h)->level;
+    return 0;
+}
+
+int32_t gpio_write(gpio_handle_t h, uint8_t level)
+{
+    if (h == NULL) return -1;
+    ((struct gpio_mock *)h)->level = (level != 0) ? 1 : 0;
+    return 0;
+}
+
+int32_t gpio_ioctl(gpio_handle_t h, uint32_t cmd, void *arg)
+{
+    (void)h; (void)cmd; (void)arg;
+    return 0;
+}
+
+void gpio_close(gpio_handle_t h)
+{
+    if (h == NULL) return;
+    ((struct gpio_mock *)h)->is_open = false;
+}
+
+void gpio_mock_set_level(const char *name, uint8_t level)
+{
+    for (int i = 0; i < MAX_GPIO_DEVS; i++) {
+        if (g_gpio_mocks[i].is_open && strcmp(g_gpio_mocks[i].name, name) == 0) {
+            g_gpio_mocks[i].level = (level != 0) ? 1 : 0;
+            return;
+        }
+    }
+}
+
+uint8_t gpio_mock_get_level(const char *name)
+{
+    for (int i = 0; i < MAX_GPIO_DEVS; i++) {
+        if (g_gpio_mocks[i].is_open && strcmp(g_gpio_mocks[i].name, name) == 0) {
+            return g_gpio_mocks[i].level;
+        }
+    }
+    return 0;
+}
+
+void gpio_mock_reset_all(void)
+{
+    memset(g_gpio_mocks, 0, sizeof(g_gpio_mocks));
+}
+
+
+/* ---- ADC mock ---- */
+
+struct adc_mock {
+    char     name[16];
+    uint32_t millivolts;
+    bool     is_open;
+};
+
+static struct adc_mock g_adc_mocks[MAX_ADC_DEVS];
+
+adc_handle_t adc_open(const char *name, const adc_cfg_t *cfg)
+{
+    (void)cfg;
+    if (name == NULL) return NULL;
+    for (int i = 0; i < MAX_ADC_DEVS; i++) {
+        if (!g_adc_mocks[i].is_open) {
+            strncpy(g_adc_mocks[i].name, name, sizeof(g_adc_mocks[i].name) - 1);
+            g_adc_mocks[i].millivolts = 0;
+            g_adc_mocks[i].is_open = true;
+            return (adc_handle_t)&g_adc_mocks[i];
+        }
+    }
+    return NULL;
+}
+
+int32_t adc_read(adc_handle_t h, uint32_t channel, uint32_t *millivolts)
+{
+    (void)channel;   /* single-channel mock */
+    if (h == NULL || millivolts == NULL) return -1;
+    *millivolts = ((struct adc_mock *)h)->millivolts;
+    return 0;
+}
+
+int32_t adc_ioctl(adc_handle_t h, uint32_t cmd, void *arg)
+{
+    (void)h; (void)cmd; (void)arg;
+    return 0;
+}
+
+void adc_close(adc_handle_t h)
+{
+    if (h == NULL) return;
+    ((struct adc_mock *)h)->is_open = false;
+}
+
+void adc_mock_set_reading(const char *name, uint32_t millivolts)
+{
+    for (int i = 0; i < MAX_ADC_DEVS; i++) {
+        if (g_adc_mocks[i].is_open && strcmp(g_adc_mocks[i].name, name) == 0) {
+            g_adc_mocks[i].millivolts = millivolts;
+            return;
+        }
+    }
+}
+
+void adc_mock_reset_all(void)
+{
+    memset(g_adc_mocks, 0, sizeof(g_adc_mocks));
+}
+
+{% if has_i2c %}
+{% set i2c_buses = [] %}
+{% for p in peripherals if 'I2C' in p.model.interface %}
+{% if p.bus not in i2c_buses %}
+{% set _ = i2c_buses.append(p.bus) %}
+{% endif %}
+{% endfor %}
+
+/* ---- I2C mock ----
+ * In-memory replacement for i2c_api.  One bus handle per physical bus;
+ * several slave devices (by 7-bit address) can live on the same bus.
+ * A default MPU6050 (WHO_AM_I = 0x68) is preloaded on "i2c1" so the
+ * mpu6050 component's init() succeeds out of the box.
+ * =================================================================== */
+
+#define MOCK_I2C_MAX_BUSES   {{ [2, i2c_buses | length] | max }}
+#define MOCK_I2C_MAX_DEVICES 8
+#define MOCK_I2C_MEM_SIZE    128
+
+struct i2c_dev {
+    char   name[8];
+    uint8_t is_open;
+    struct {
+        uint8_t addr;
+        uint8_t present;
+        uint8_t mem[MOCK_I2C_MEM_SIZE];
+    } devs[MOCK_I2C_MAX_DEVICES];
+};
+
+static struct i2c_dev g_i2c_buses[MOCK_I2C_MAX_BUSES];
+static uint32_t g_i2c_read_calls  = 0;
+static uint32_t g_i2c_write_calls = 0;
+
+/* Buses that actually exist in this build — mirrors the registry generated in
+ * src/drivers/i2c_api.c.  i2c_open() resolves against these only, so an
+ * undeclared or misspelled bus name fails here exactly as it does on target.
+ * (The mock used to create a bus on demand, which silently swallowed bus-name
+ *  mismatches — see docs/reviews/code-review-2026-09-15-misra-c99.md P0-1.) */
+static const char *const g_i2c_bus_names[] = {
+{% for bus in i2c_buses %}
+    "{{ bus | lower }}",
+{% endfor %}
+};
+static const uint32_t g_i2c_bus_name_count = {{ i2c_buses | length }};
+
+/* Case-insensitive, matching i2c_open() on target. */
+static int i2c_mock_name_eq(const char *a, const char *b)
+{
+    if (a == NULL || b == NULL) {
+        return 0;
+    }
+    while (*a != '\0' && *b != '\0') {
+        unsigned char ca = (unsigned char)*a;
+        unsigned char cb = (unsigned char)*b;
+        if ((ca >= (unsigned char)'A') && (ca <= (unsigned char)'Z')) ca = (unsigned char)(ca + 32U);
+        if ((cb >= (unsigned char)'A') && (cb <= (unsigned char)'Z')) cb = (unsigned char)(cb + 32U);
+        if (ca != cb) {
+            return 0;
+        }
+        a++;
+        b++;
+    }
+    return (*a == *b) ? 1 : 0;
+}
+
+static struct i2c_dev *i2c_mock_find_bus(const char *name)
+{
+    if (name == NULL) {
+        return NULL;
+    }
+    for (int i = 0; i < MOCK_I2C_MAX_BUSES; i++) {
+        if (g_i2c_buses[i].name[0] != '\0' &&
+            i2c_mock_name_eq(g_i2c_buses[i].name, name) != 0) {
+            return &g_i2c_buses[i];
+        }
+    }
+    return NULL;
+}
+
+/* Only ever used to materialise the static registry above. */
+static struct i2c_dev *i2c_mock_create_bus(const char *name)
+{
+    for (int i = 0; i < MOCK_I2C_MAX_BUSES; i++) {
+        if (g_i2c_buses[i].name[0] == '\0') {
+            strncpy(g_i2c_buses[i].name, name, sizeof(g_i2c_buses[i].name) - 1);
+            g_i2c_buses[i].name[sizeof(g_i2c_buses[i].name) - 1] = '\0';
+            return &g_i2c_buses[i];
+        }
+    }
+    return NULL;
+}
+
+static void i2c_mock_seed_buses(void)
+{
+    for (uint32_t i = 0; i < g_i2c_bus_name_count; i++) {
+        if (i2c_mock_find_bus(g_i2c_bus_names[i]) == NULL) {
+            (void)i2c_mock_create_bus(g_i2c_bus_names[i]);
+        }
+    }
+}
+
+static uint8_t *i2c_mock_find_mem(struct i2c_dev *b, uint8_t addr)
+{
+    for (int i = 0; i < MOCK_I2C_MAX_DEVICES; i++) {
+        if (b->devs[i].present && b->devs[i].addr == addr) {
+            return b->devs[i].mem;
+        }
+    }
+    return NULL;
+}
+
+i2c_handle_t i2c_open(const char *bus_name, const i2c_cfg_t *cfg)
+{
+    struct i2c_dev *b;
+    (void)cfg;
+    if (bus_name == NULL) {
+        return NULL;
+    }
+    /* Registry lookup only — no on-demand creation, so this behaves exactly
+     * like the target implementation in src/drivers/i2c_api.c. */
+    b = i2c_mock_find_bus(bus_name);
+    if (b == NULL) {
+        return NULL;
+    }
+    b->is_open = 1;
+    return (i2c_handle_t)b;
+}
+
+const char *i2c_name(i2c_handle_t h)
+{
+    return (h == NULL) ? NULL : h->name;
+}
+
+int32_t i2c_mem_read(i2c_handle_t h, uint8_t dev_addr, uint16_t mem_addr,
+                     uint8_t mem_addr_size,
+                     uint8_t *buf, uint32_t len, uint32_t timeout_ms)
+{
+    uint8_t *mem;
+    (void)mem_addr_size; (void)timeout_ms;
+    if (h == NULL || buf == NULL || len == 0) {
+        return -5;
+    }
+    g_i2c_read_calls++;
+    mem = i2c_mock_find_mem(h, dev_addr);
+    if (mem == NULL || (uint32_t)mem_addr + len > MOCK_I2C_MEM_SIZE) {
+        return -2;
+    }
+    memcpy(buf, &mem[mem_addr], len);
+    return 0;
+}
+
+int32_t i2c_mem_write(i2c_handle_t h, uint8_t dev_addr, uint16_t mem_addr,
+                      uint8_t mem_addr_size,
+                      const uint8_t *buf, uint32_t len, uint32_t timeout_ms)
+{
+    uint8_t *mem;
+    (void)mem_addr_size; (void)timeout_ms;
+    if (h == NULL || buf == NULL || len == 0) {
+        return -5;
+    }
+    g_i2c_write_calls++;
+    mem = i2c_mock_find_mem(h, dev_addr);
+    if (mem == NULL || (uint32_t)mem_addr + len > MOCK_I2C_MEM_SIZE) {
+        return -2;
+    }
+    memcpy(&mem[mem_addr], buf, len);
+    return 0;
+}
+
+int32_t i2c_read_reg(i2c_handle_t h, uint8_t dev_addr, uint8_t reg,
+                     uint8_t *buf, uint32_t len, uint32_t timeout_ms)
+{
+    return i2c_mem_read(h, dev_addr, reg, I2C_MEMADDR_SIZE_8BIT,
+                        buf, len, timeout_ms);
+}
+
+int32_t i2c_write_reg(i2c_handle_t h, uint8_t dev_addr, uint8_t reg,
+                      const uint8_t *buf, uint32_t len, uint32_t timeout_ms)
+{
+    return i2c_mem_write(h, dev_addr, reg, I2C_MEMADDR_SIZE_8BIT,
+                         buf, len, timeout_ms);
+}
+
+int32_t i2c_transmit(i2c_handle_t h, uint8_t dev_addr,
+                     const uint8_t *buf, uint32_t len, uint32_t timeout_ms)
+{
+    (void)dev_addr; (void)timeout_ms;
+    if (h == NULL || buf == NULL || len == 0) {
+        return -5;
+    }
+    g_i2c_write_calls++;
+    return 0;
+}
+
+int32_t i2c_receive(i2c_handle_t h, uint8_t dev_addr,
+                    uint8_t *buf, uint32_t len, uint32_t timeout_ms)
+{
+    (void)dev_addr; (void)timeout_ms;
+    if (h == NULL || buf == NULL || len == 0) {
+        return -5;
+    }
+    g_i2c_read_calls++;
+    memset(buf, 0xFF, len);
+    return 0;
+}
+
+int32_t i2c_is_device_ready(i2c_handle_t h, uint8_t dev_addr, uint32_t tries)
+{
+    (void)tries;
+    if (h == NULL) {
+        return -5;
+    }
+    return (i2c_mock_find_mem(h, dev_addr) != NULL) ? 0 : -2;
+}
+
+int32_t i2c_scan(i2c_handle_t h, uint8_t *found, uint32_t max_count, uint32_t tries)
+{
+    uint32_t count = 0;
+    if (h == NULL || found == NULL) {
+        return -5;
+    }
+    for (int d = 0; d < MOCK_I2C_MAX_DEVICES; d++) {
+        if (h->devs[d].present && count < max_count) {
+            found[count++] = h->devs[d].addr;
+        }
+    }
+    (void)tries;
+    return (int32_t)count;
+}
+
+void i2c_mock_add_device(const char *bus_name, uint8_t addr,
+                         const uint8_t *init, uint32_t len)
+{
+    /* Attach to an existing bus only.  Adding a device must not conjure up a
+     * bus that the firmware itself cannot open (see P0-1). */
+    struct i2c_dev *b = i2c_mock_find_bus(bus_name);
+    if (b == NULL) {
+        return;
+    }
+    for (int i = 0; i < MOCK_I2C_MAX_DEVICES; i++) {
+        if (!b->devs[i].present) {
+            b->devs[i].addr = addr;
+            b->devs[i].present = 1;
+            memset(b->devs[i].mem, 0, MOCK_I2C_MEM_SIZE);
+            if (init != NULL) {
+                if (len > MOCK_I2C_MEM_SIZE) {
+                    len = MOCK_I2C_MEM_SIZE;
+                }
+                memcpy(b->devs[i].mem, init, len);
+            }
+            return;
+        }
+    }
+}
+
+void i2c_mock_set_reg(const char *bus_name, uint8_t addr, uint8_t reg, uint8_t val)
+{
+    struct i2c_dev *b = i2c_mock_find_bus(bus_name);
+    uint8_t *mem = (b != NULL) ? i2c_mock_find_mem(b, addr) : NULL;
+    if (mem != NULL && reg < MOCK_I2C_MEM_SIZE) {
+        mem[reg] = val;
+    }
+}
+
+uint8_t i2c_mock_get_reg(const char *bus_name, uint8_t addr, uint8_t reg)
+{
+    struct i2c_dev *b = i2c_mock_find_bus(bus_name);
+    uint8_t *mem = (b != NULL) ? i2c_mock_find_mem(b, addr) : NULL;
+    if (mem != NULL && reg < MOCK_I2C_MEM_SIZE) {
+        return mem[reg];
+    }
+    return 0;
+}
+
+uint32_t i2c_mock_read_count(void)  { return g_i2c_read_calls; }
+uint32_t i2c_mock_write_count(void) { return g_i2c_write_calls; }
+
+void i2c_mock_reset_all(void)
+{
+    memset(g_i2c_buses, 0, sizeof(g_i2c_buses));
+    g_i2c_read_calls  = 0;
+    g_i2c_write_calls = 0;
+    /* Re-seed the buses that exist in this build (mirrors i2c_api.c) */
+    i2c_mock_seed_buses();
+    /* Preload a default MPU6050 so component init() succeeds */
+    i2c_mock_add_device("i2c1", 0x68, NULL, 0);
+    i2c_mock_set_reg("i2c1", 0x68, 0x75, 0x68);
+    /* Preload an AS5600 magnetic encoder so FOC motor init() succeeds */
+    i2c_mock_add_device("i2c1", 0x36, NULL, 0);
+}
+{% endif %}
+
+{% if has_spi %}
+{% set spi_buses = [] %}
+{% for p in peripherals if 'SPI' in p.model.interface %}
+{% if p.bus not in spi_buses %}
+{% set _ = spi_buses.append(p.bus) %}
+{% endif %}
+{% endfor %}
+
+/* ---- SPI mock ----
+ * In-memory replacement for spi_api.  Single-device register model
+ * (MPU6500-style): first TX byte is the register address with R/W in
+ * bit 7.  A default MPU6500 (WHO_AM_I = 0x70) is preloaded so the imu
+ * component's init() succeeds out of the box.
+ * =================================================================== */
+
+#define MOCK_SPI_MAX_BUSES {{ [2, spi_buses | length] | max }}
+#define MOCK_SPI_MEM_SIZE 128
+
+struct spi_dev {
+    char    name[8];
+    uint8_t is_open;
+    uint8_t mem[MOCK_SPI_MEM_SIZE];
+};
+
+static struct spi_dev g_spi_buses[MOCK_SPI_MAX_BUSES];
+static uint32_t g_spi_read_calls  = 0;
+static uint32_t g_spi_write_calls = 0;
+
+/* Buses that exist in this build — mirrors spi_api.c (see the I2C note above). */
+static const char *const g_spi_bus_names[] = {
+{% for bus in spi_buses %}
+    "{{ bus | lower }}",
+{% endfor %}
+};
+static const uint32_t g_spi_bus_name_count = {{ spi_buses | length }};
+
+static int spi_mock_name_eq(const char *a, const char *b)
+{
+    if (a == NULL || b == NULL) {
+        return 0;
+    }
+    while (*a != '\0' && *b != '\0') {
+        unsigned char ca = (unsigned char)*a;
+        unsigned char cb = (unsigned char)*b;
+        if ((ca >= (unsigned char)'A') && (ca <= (unsigned char)'Z')) ca = (unsigned char)(ca + 32U);
+        if ((cb >= (unsigned char)'A') && (cb <= (unsigned char)'Z')) cb = (unsigned char)(cb + 32U);
+        if (ca != cb) {
+            return 0;
+        }
+        a++;
+        b++;
+    }
+    return (*a == *b) ? 1 : 0;
+}
+
+static struct spi_dev *spi_mock_find_bus(const char *name)
+{
+    if (name == NULL) {
+        return NULL;
+    }
+    for (int i = 0; i < MOCK_SPI_MAX_BUSES; i++) {
+        if (g_spi_buses[i].name[0] != '\0' &&
+            spi_mock_name_eq(g_spi_buses[i].name, name) != 0) {
+            return &g_spi_buses[i];
+        }
+    }
+    return NULL;
+}
+
+static struct spi_dev *spi_mock_create_bus(const char *name)
+{
+    for (int i = 0; i < MOCK_SPI_MAX_BUSES; i++) {
+        if (g_spi_buses[i].name[0] == '\0') {
+            strncpy(g_spi_buses[i].name, name,
+                    sizeof(g_spi_buses[i].name) - 1);
+            g_spi_buses[i].name[sizeof(g_spi_buses[i].name) - 1] = '\0';
+            return &g_spi_buses[i];
+        }
+    }
+    return NULL;
+}
+
+static void spi_mock_seed_buses(void)
+{
+    for (uint32_t i = 0; i < g_spi_bus_name_count; i++) {
+        if (spi_mock_find_bus(g_spi_bus_names[i]) == NULL) {
+            (void)spi_mock_create_bus(g_spi_bus_names[i]);
+        }
+    }
+}
+
+spi_handle_t spi_open(const char *bus_name, const spi_cfg_t *cfg)
+{
+    struct spi_dev *b;
+    (void)cfg;
+    if (bus_name == NULL) {
+        return NULL;
+    }
+    /* Registry lookup only — same semantics as spi_api.c on target. */
+    b = spi_mock_find_bus(bus_name);
+    if (b == NULL) {
+        return NULL;
+    }
+    b->is_open = 1;
+    return (spi_handle_t)b;
+}
+
+const char *spi_name(spi_handle_t h)
+{
+    return (h == NULL) ? NULL : h->name;
+}
+
+int32_t spi_transfer(spi_handle_t h, const char *cs_name,
+                     const uint8_t *tx, uint8_t *rx, uint32_t len,
+                     uint32_t timeout_ms)
+{
+    uint32_t i;
+    uint8_t  reg;
+    (void)cs_name; (void)timeout_ms;
+    if (h == NULL || tx == NULL || rx == NULL || len == 0) {
+        return -5;
+    }
+    reg = tx[0] & 0x7FU;
+    if (tx[0] & 0x80U) {
+        g_spi_read_calls++;
+        rx[0] = 0x00;
+        for (i = 1; i < len; i++) {
+            rx[i] = (reg < MOCK_SPI_MEM_SIZE) ? h->mem[reg++] : 0x00;
+        }
+    } else {
+        g_spi_write_calls++;
+        for (i = 1; i < len; i++) {
+            if (reg < MOCK_SPI_MEM_SIZE) {
+                h->mem[reg++] = tx[i];
+            }
+        }
+        memset(rx, 0, len);
+    }
+    return 0;
+}
+
+int32_t spi_transmit(spi_handle_t h, const char *cs_name,
+                     const uint8_t *tx, uint32_t len, uint32_t timeout_ms)
+{
+    (void)cs_name; (void)timeout_ms;
+    if (h == NULL || tx == NULL || len == 0) {
+        return -5;
+    }
+    g_spi_write_calls++;
+    if (len >= 2) {
+        uint8_t reg = tx[0] & 0x7FU;
+        for (uint32_t i = 1; i < len && reg < MOCK_SPI_MEM_SIZE; i++) {
+            h->mem[reg++] = tx[i];
+        }
+    }
+    return 0;
+}
+
+int32_t spi_receive(spi_handle_t h, const char *cs_name,
+                    uint8_t *rx, uint32_t len, uint32_t timeout_ms)
+{
+    (void)cs_name; (void)timeout_ms;
+    if (h == NULL || rx == NULL || len == 0) {
+        return -5;
+    }
+    g_spi_read_calls++;
+    memset(rx, 0xFF, len);
+    return 0;
+}
+
+int32_t spi_read_reg(spi_handle_t h, const char *cs_name, uint8_t reg,
+                     uint8_t *buf, uint32_t len, uint32_t timeout_ms)
+{
+    uint8_t tx[2 + 32];
+    uint8_t rx[2 + 32];
+    uint32_t i;
+    (void)cs_name;
+    if (h == NULL || buf == NULL || len == 0 || len > 32) {
+        return -5;
+    }
+    tx[0] = (uint8_t)(reg | 0x80U);
+    memset(&tx[1], 0, len);
+    if (spi_transfer(h, cs_name, tx, rx, len + 1, timeout_ms) != 0) {
+        return -2;
+    }
+    for (i = 0; i < len; i++) {
+        buf[i] = rx[i + 1];
+    }
+    return 0;
+}
+
+int32_t spi_write_reg(spi_handle_t h, const char *cs_name, uint8_t reg,
+                      const uint8_t *buf, uint32_t len, uint32_t timeout_ms)
+{
+    uint8_t tx[1 + 32];
+    uint8_t rx[1 + 32];
+    uint32_t i;
+    (void)cs_name;
+    if (h == NULL || buf == NULL || len == 0 || len > 32) {
+        return -5;
+    }
+    tx[0] = (uint8_t)(reg & 0x7FU);
+    for (i = 0; i < len; i++) {
+        tx[i + 1] = buf[i];
+    }
+    return spi_transfer(h, cs_name, tx, rx, len + 1, timeout_ms);
+}
+
+uint32_t spi_mock_read_count(void)  { return g_spi_read_calls; }
+uint32_t spi_mock_write_count(void) { return g_spi_write_calls; }
+
+void spi_mock_reset_all(void)
+{
+    struct spi_dev *b;
+    memset(g_spi_buses, 0, sizeof(g_spi_buses));
+    g_spi_read_calls  = 0;
+    g_spi_write_calls = 0;
+    /* Re-seed the buses that exist in this build (mirrors spi_api.c) */
+    spi_mock_seed_buses();
+    /* Preload a default MPU6500 so the imu component init() succeeds */
+    b = spi_mock_find_bus("spi1");
+    if (b != NULL) {
+        b->mem[0x75] = 0x70;
+    }
+}
+{% endif %}

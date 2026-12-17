@@ -23,12 +23,12 @@
 # 其它环境变量:
 #   PYTHON_BIN      用于创建 venv 的 Python（默认自动找 python3 / python）
 #   VENV_DIR        venv 目录（默认 backend/.venv）
-#   HW2C_ROOT       hw2c 引擎仓库路径（默认同级 ../hw2c 或 backend/hw2c）
+#   HW2C_ROOT       hw2c 引擎路径（默认仓库内 hw2c/ 内联快照，其次同级 ../hw2c）
 #   ALLOW_MISSING_ENGINE=1  引擎缺失时仍继续启动（默认拒绝并给出获取方式）
 #   LOG_LEVEL       uvicorn 日志级别（默认 info）
 #
 # 说明:
-#   - HW2C Studio 依附 hw2c 开源项目，无法单独运行；启动前会校验引擎目录。
+#   - hw2c 引擎源码已内联在本仓库 hw2c/ 目录（克隆即得）；HW2C_ROOT 可显式覆盖。
 #   - 运行期文件在 backend/.run/（pid 与日志 backend/.run/backend.log），已加入 .gitignore。
 #   - 调试/烧录相关能力仍需显式设置 HW2C_ENABLE_FLASH=1 才会开放。
 
@@ -154,7 +154,7 @@ ensure_venv() {
 }
 
 # ---------------------------------------------------------------------------
-# 引擎校验（hw2c 是必需的同级依赖）
+# 引擎校验（hw2c 引擎源码内联在仓库 hw2c/，必需）
 # ---------------------------------------------------------------------------
 check_engine() {
     local venv_py resolved
@@ -187,10 +187,11 @@ PY
     cat >&2 <<EOF
 [deploy] ERROR: 未找到 hw2c 引擎目录: $resolved
 
-HW2C Studio 依附 hw2c 开源项目，无法单独运行。请任选其一：
-  1) 将 hw2c 克隆到与 hw2c-studio 同级的目录:
+hw2c 引擎源码已内联在本仓库 hw2c/ 目录，正常克隆后应存在。请任选其一恢复：
+  1) 从上游同步快照到仓库内（默认源 ../hw2c）:
+       python scripts/sync_hw2c.py
+  2) 将 hw2c 克隆到同级目录（本地联动开发）:
        git clone https://github.com/jinliangliu/hw2c.git "${parent}/hw2c"
-  2) 在仓库内放置（CI 布局）: ${ROOT_DIR}/hw2c
   3) 显式指定: export HW2C_ROOT=/path/to/hw2c
 确认后重新执行本脚本；如只想先起服务可设置 ALLOW_MISSING_ENGINE=1。
 EOF
