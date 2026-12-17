@@ -154,8 +154,8 @@ const {
 
 const {
     model: bindModel,
-    addInterrupt, removeInterrupt,
-    addPeripheralAssign, removePeripheralAssign,
+    addInterrupt, removeInterrupt, writeInterrupt,
+    addPeripheralAssign, removePeripheralAssign, writePeripheralAssign,
     addRouting, removeRouting, writeRouting,
     loadFromApi: loadBind,
 } = useBindModel(bindYamlRef)
@@ -430,6 +430,14 @@ function handleRemoveRouting(index: number) {
 
 function handleUpdateRouting(index: number, field: string, value: unknown) {
     writeRouting(index, field as any, value)
+}
+
+function handleUpdateInterrupt(index: number, field: string, value: unknown) {
+    writeInterrupt(index, field as any, value)
+}
+
+function handleUpdatePeripheralAssign(index: number, field: string, value: unknown) {
+    writePeripheralAssign(index, field as any, value)
 }
 
 /** Update behavior (state machine) — single write path via setBehavior */
@@ -960,6 +968,8 @@ cd hw2c && pip install -e .</code></pre>
                         @add-routing="handleAddRouting"
                         @remove-routing="handleRemoveRouting"
                         @update-routing="handleUpdateRouting"
+                        @update-interrupt="handleUpdateInterrupt"
+                        @update-peripheral-assign="handleUpdatePeripheralAssign"
                     />
                 </div>
 
