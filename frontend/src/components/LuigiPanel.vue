@@ -91,6 +91,36 @@ interface LLMConfig {
     max_tokens: number
 }
 
+interface ProviderPreset {
+    label: string
+    baseUrl: string
+    models: string[]
+}
+
+/** OpenAI-compatible providers with sensible defaults for the form. */
+const PROVIDER_PRESETS: Record<string, ProviderPreset> = {
+    openai: {
+        label: 'OpenAI',
+        baseUrl: 'https://api.openai.com/v1',
+        models: ['gpt-4o-mini', 'gpt-4o'],
+    },
+    deepseek: {
+        label: 'DeepSeek',
+        baseUrl: 'https://api.deepseek.com/v1',
+        models: ['deepseek-v4-flash', 'deepseek-v4-pro'],
+    },
+    ollama: {
+        label: 'Ollama (local)',
+        baseUrl: 'http://localhost:11434/v1',
+        models: ['qwen2.5:7b', 'llama3.1:8b'],
+    },
+    vllm: {
+        label: 'vLLM (local)',
+        baseUrl: 'http://localhost:8000/v1',
+        models: [],
+    },
+}
+
 const showSettings = ref(false)
 const llmConfig = ref<LLMConfig>({
     enabled: false,
@@ -101,6 +131,28 @@ const llmConfig = ref<LLMConfig>({
     temperature: 0.7,
     max_tokens: 2048,
 })
+
+const currentPreset = computed(() => PROVIDER_PRESETS[llmConfig.value.provider] ?? null)
+
+/** Switching provider resets base URL / model only when they were still a preset default. */
+function onProviderChange() {
+    const preset = PROVIDER_PRESETS[llmConfig.value.provider]
+    if (!preset) return
+    const knownBaseUrls = Object.values(PROVIDER_PRESETS).map(p => p.baseUrl)
+    if (!llmConfig.value.base_url || knownBaseUrls.includes(llmConfig.value.base_url)) {
+        llmConfig.value.base_url = preset.baseUrl
+    }
+    const knownModels = Object.values(PROVIDER_PRESETS).flatMap(p => p.models)
+    if (!llmConfig.value.model || knownModels.includes(llmConfig.value.model)) {
+        llmConfig.value.model = preset.models[0] ?? ''
+    }
+    saveLLMConfig()
+}
+
+function pickModel(model: string) {
+    llmConfig.value.model = model
+    saveLLMConfig()
+}
 
 function loadLLMConfig() {
     try {
@@ -666,15 +718,35 @@ defineExpose({ open: openPanel, close: closePanel })
                 <div v-if="llmConfig.enabled" class="settings-fields">
                     <label class="setting-field">
                         <span>Provider</span>
-                        <select v-model="llmConfig.provider" @change="saveLLMConfig">
+                        <select v-model="llmConfig.provider" @change="onProviderChange">
                             <option value="openai">OpenAI</option>
+                            <option value="deepseek">DeepSeek</option>
                             <option value="ollama">Ollama (local)</option>
                             <option value="vllm">vLLM (local)</option>
                         </select>
                     </label>
                     <label class="setting-field">
                         <span>Model</span>
-                        <input type="text" v-model="llmConfig.model" placeholder="gpt-4o-mini" @change="saveLLMConfig" />
+                        <input
+                            type="text"
+                            v-model="llmConfig.model"
+                            :list="currentPreset && currentPreset.models.length ? 'llm-model-options' : undefined"
+                            :placeholder="currentPreset?.models[0] || 'model name'"
+                            @change="saveLLMConfig"
+                        />
+                        <datalist id="llm-model-options">
+                            <option v-for="m in currentPreset?.models || []" :key="m" :value="m" />
+                        </datalist>
+                        <span v-if="currentPreset && currentPreset.models.length" class="model-chips">
+                            <button
+                                v-for="m in currentPreset.models"
+                                :key="m"
+                                type="button"
+                                class="model-chip"
+                                :class="{ active: llmConfig.model === m }"
+                                @click="pickModel(m)"
+                            >{{ m }}</button>
+                        </span>
                     </label>
                     <label class="setting-field">
                         <span>API Key</span>
@@ -682,7 +754,12 @@ defineExpose({ open: openPanel, close: closePanel })
                     </label>
                     <label class="setting-field">
                         <span>Base URL</span>
-                        <input type="text" v-model="llmConfig.base_url" placeholder="https://api.openai.com/v1" @change="saveLLMConfig" />
+                        <input
+                            type="text"
+                            v-model="llmConfig.base_url"
+                            :placeholder="currentPreset?.baseUrl || 'https://api.openai.com/v1'"
+                            @change="saveLLMConfig"
+                        />
                     </label>
                     <label class="setting-field">
                         <span>Temperature: {{ llmConfig.temperature }}</span>
@@ -897,6 +974,30 @@ defineExpose({ open: openPanel, close: closePanel })
     color: var(--text-dim);
     margin: 0;
     line-height: 1.4;
+}
+.model-chips {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.3rem;
+    margin-top: 0.25rem;
+}
+.model-chip {
+    padding: 1px 7px;
+    border: 1px solid var(--border);
+    border-radius: 99px;
+    background: transparent;
+    color: var(--text-dim);
+    font-size: 0.68rem;
+    cursor: pointer;
+}
+.model-chip:hover {
+    border-color: #3b82f6;
+    color: #60a5fa;
+}
+.model-chip.active {
+    border-color: #3b82f6;
+    color: #60a5fa;
+    background: rgba(59, 130, 246, 0.12);
 }
 .server-config-row {
     display: flex;

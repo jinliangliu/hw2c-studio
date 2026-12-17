@@ -140,6 +140,9 @@ class LLMConfig:
         """Default base URL for each provider."""
         defaults = {
             "openai": "https://api.openai.com/v1",
+            # DeepSeek exposes an OpenAI-compatible endpoint; /v1 is accepted
+            # and does not refer to a model version.
+            "deepseek": "https://api.deepseek.com/v1",
             "azure": "",  # User must provide
             "ollama": "http://localhost:11434/v1",
             "vllm": "http://localhost:8000/v1",
