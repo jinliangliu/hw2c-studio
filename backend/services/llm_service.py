@@ -117,37 +117,57 @@ TOOL_DEFINITIONS = [
 ]
 
 
+# Default endpoints / models for the OpenAI-compatible providers Luigi knows.
+# DeepSeek values follow https://api-docs.deepseek.com/zh-cn/ (2026-12):
+# base_url https://api.deepseek.com, models deepseek-flash (V4.1 Flash) and
+# deepseek-v4-pro.
+_DEFAULT_BASE_URLS = {
+    "openai": "https://api.openai.com/v1",
+    "deepseek": "https://api.deepseek.com",
+    "azure": "",  # User must provide
+    "ollama": "http://localhost:11434/v1",
+    "vllm": "http://localhost:8000/v1",
+}
+
+_DEFAULT_MODELS = {
+    "openai": "gpt-4o-mini",
+    "deepseek": "deepseek-flash",
+    "ollama": "qwen2.5:7b",
+    "vllm": "",
+}
+
+
 class LLMConfig:
     """LLM configuration for a single request."""
 
     def __init__(
         self,
         provider: str = "openai",
-        model: str = "gpt-4o-mini",
+        model: str = "",
         api_key: str = "",
         base_url: str = "",
         temperature: float = 0.7,
-        max_tokens: int = 2048,
+        max_tokens: int = 4096,
     ):
-        self.provider = provider
-        self.model = model
+        self.provider = provider or "openai"
+        self.model = model or self._default_model(self.provider)
         self.api_key = api_key
-        self.base_url = base_url or self._default_base_url(provider)
+        self.base_url = (base_url or self._default_base_url(self.provider)).rstrip("/")
         self.temperature = temperature
         self.max_tokens = max_tokens
 
     def _default_base_url(self, provider: str) -> str:
         """Default base URL for each provider."""
-        defaults = {
-            "openai": "https://api.openai.com/v1",
-            # DeepSeek exposes an OpenAI-compatible endpoint; /v1 is accepted
-            # and does not refer to a model version.
-            "deepseek": "https://api.deepseek.com/v1",
-            "azure": "",  # User must provide
-            "ollama": "http://localhost:11434/v1",
-            "vllm": "http://localhost:8000/v1",
-        }
-        return defaults.get(provider, "")
+        return _DEFAULT_BASE_URLS.get(provider, "")
+
+    def _default_model(self, provider: str) -> str:
+        """Default model for each provider."""
+        return _DEFAULT_MODELS.get(provider, "")
+
+    @property
+    def is_deepseek(self) -> bool:
+        """True for the DeepSeek API or a DeepSeek-compatible gateway."""
+        return self.provider == "deepseek" or "api.deepseek.com" in self.base_url
 
     def is_configured(self) -> bool:
         """Check if LLM is properly configured."""
@@ -189,6 +209,38 @@ def get_llm_config_from_env() -> LLMConfig | None:
     )
 
 
+def _build_payload(
+    messages: list[dict[str, str]],
+    config: LLMConfig,
+    stream: bool = False,
+    tools: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Build the OpenAI-compatible chat-completions request body.
+
+    DeepSeek specifics (docs.deepseek.com, 2026-12):
+    * thinking mode is ON by default; with ``tools`` present every follow-up
+      request must echo ``reasoning_content`` back or the API answers 400.
+      Luigi keeps plain conversation history (role/content only), so it pins
+      ``thinking: disabled`` for DeepSeek: lower latency, temperature applies,
+      and tool proposals stay reliable.
+    * ``deepseek-flash`` is the recommended general model; ``deepseek-v4-pro``
+      is the "pro" tier.
+    """
+    payload: dict[str, Any] = {
+        "model": config.model,
+        "messages": messages,
+        "temperature": config.temperature,
+        "max_tokens": config.max_tokens,
+        "stream": stream,
+    }
+    if config.is_deepseek:
+        payload["thinking"] = {"type": "disabled"}
+    if tools:
+        payload["tools"] = tools
+        payload["tool_choice"] = "auto"
+    return payload
+
+
 async def call_llm(
     messages: list[dict[str, str]],
     config: LLMConfig,
@@ -216,18 +268,7 @@ async def call_llm(
     if config.api_key:
         headers["Authorization"] = f"Bearer {config.api_key}"
 
-    payload = {
-        "model": config.model,
-        "messages": messages,
-        "temperature": config.temperature,
-        "max_tokens": config.max_tokens,
-        "stream": stream,
-    }
-
-    if tools:
-        payload["tools"] = tools
-        payload["tool_choice"] = "auto"
-
+    payload = _build_payload(messages, config, stream=stream, tools=tools)
     url = f"{config.base_url}/chat/completions"
 
     if stream:
@@ -249,14 +290,14 @@ async def _call_llm_once(url: str, headers: dict, payload: dict) -> str | dict[s
         data = resp.json()
         message = data["choices"][0]["message"]
 
-        # Check if model wants to call tools
-        if "tool_calls" in message and message["tool_calls"]:
+        # Check if model wants to call tools (content is often null here)
+        if message.get("tool_calls"):
             return {
                 "tool_calls": message["tool_calls"],
-                "content": message.get("content", "")
+                "content": message.get("content") or "",
             }
 
-        return message.get("content", "")
+        return message.get("content") or ""
 
 
 async def _stream_llm(url: str, headers: dict, payload: dict) -> AsyncIterator[str]:

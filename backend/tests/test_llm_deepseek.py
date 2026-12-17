@@ -1,26 +1,69 @@
-"""DeepSeek provider preset tests for Luigi's LLM configuration."""
+"""DeepSeek provider defaults for Luigi's LLM configuration.
+
+Defaults follow https://api-docs.deepseek.com/zh-cn/ (2026-12):
+base_url https://api.deepseek.com, models deepseek-flash / deepseek-v4-pro.
+"""
 
 from __future__ import annotations
 
-from services.llm_service import LLMConfig
+from services.llm_service import LLMConfig, _build_payload
+
+TOOLS = [{
+    "type": "function",
+    "function": {"name": "noop", "description": "noop", "parameters": {"type": "object", "properties": {}}},
+}]
 
 
-def test_deepseek_default_base_url() -> None:
-    cfg = LLMConfig(provider="deepseek", model="deepseek-v4-flash", api_key="sk-test")
-    assert cfg.base_url == "https://api.deepseek.com/v1"
+def test_deepseek_defaults() -> None:
+    cfg = LLMConfig(provider="deepseek", api_key="sk-test")
+    assert cfg.base_url == "https://api.deepseek.com"
+    assert cfg.model == "deepseek-flash"
+    assert cfg.is_deepseek is True
     assert cfg.is_configured() is True
 
 
-def test_explicit_base_url_wins() -> None:
+def test_deepseek_explicit_model_and_base_url_win() -> None:
     cfg = LLMConfig(
         provider="deepseek",
         model="deepseek-v4-pro",
         api_key="sk-test",
-        base_url="https://proxy.example.com/v1",
+        base_url="https://proxy.example.com/v1/",
     )
+    assert cfg.model == "deepseek-v4-pro"
     assert cfg.base_url == "https://proxy.example.com/v1"
 
 
 def test_deepseek_requires_api_key() -> None:
-    cfg = LLMConfig(provider="deepseek", model="deepseek-v4-flash")
+    cfg = LLMConfig(provider="deepseek")
     assert cfg.is_configured() is False
+
+
+def test_payload_disables_thinking_for_deepseek() -> None:
+    cfg = LLMConfig(provider="deepseek", model="deepseek-flash", api_key="sk-test")
+    payload = _build_payload([{"role": "user", "content": "hi"}], cfg, tools=TOOLS)
+    # Thinking is ON by default on the API; with tools each follow-up must
+    # echo reasoning_content, which Luigi's plain history does not carry.
+    assert payload["thinking"] == {"type": "disabled"}
+    assert payload["tool_choice"] == "auto"
+    assert payload["max_tokens"] == 4096
+    assert payload["model"] == "deepseek-flash"
+
+
+def test_payload_omits_thinking_for_openai() -> None:
+    cfg = LLMConfig(provider="openai", api_key="sk-test")
+    assert cfg.model == "gpt-4o-mini"
+    payload = _build_payload([{"role": "user", "content": "hi"}], cfg)
+    assert "thinking" not in payload
+    assert "tools" not in payload
+
+
+def test_deepseek_via_custom_gateway_also_disables_thinking() -> None:
+    cfg = LLMConfig(
+        provider="openai",
+        model="deepseek-flash",
+        api_key="sk-test",
+        base_url="https://api.deepseek.com/v1",
+    )
+    assert cfg.is_deepseek is True
+    payload = _build_payload([{"role": "user", "content": "hi"}], cfg)
+    assert payload["thinking"] == {"type": "disabled"}

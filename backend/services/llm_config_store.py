@@ -26,7 +26,7 @@ class ServerLLMConfig:
     api_key: str = ""
     base_url: str = ""
     temperature: float = 0.7
-    max_tokens: int = 2048
+    max_tokens: int = 4096
     source: str = field(default="none")  # "env" | "memory" | "none"
 
 
@@ -47,7 +47,7 @@ def _seed_from_env() -> None:
             api_key=os.environ.get("LUIGI_LLM_API_KEY", ""),
             base_url=os.environ.get("LUIGI_LLM_BASE_URL", ""),
             temperature=float(os.environ.get("LUIGI_LLM_TEMPERATURE", "0.7")),
-            max_tokens=int(os.environ.get("LUIGI_LLM_MAX_TOKENS", "2048")),
+            max_tokens=int(os.environ.get("LUIGI_LLM_MAX_TOKENS", "4096")),
             source="env",
         )
 

@@ -185,7 +185,7 @@ async def chat(req: ChatRequest) -> ChatResponse:
             api_key=req.llm_config.get("api_key", ""),
             base_url=req.llm_config.get("base_url", ""),
             temperature=req.llm_config.get("temperature", 0.7),
-            max_tokens=req.llm_config.get("max_tokens", 2048),
+            max_tokens=req.llm_config.get("max_tokens", 4096),
         )
     else:
         stored = llm_config_store.effective_config()

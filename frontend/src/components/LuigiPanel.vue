@@ -106,8 +106,10 @@ const PROVIDER_PRESETS: Record<string, ProviderPreset> = {
     },
     deepseek: {
         label: 'DeepSeek',
-        baseUrl: 'https://api.deepseek.com/v1',
-        models: ['deepseek-v4-flash', 'deepseek-v4-pro'],
+        // Per https://api-docs.deepseek.com/zh-cn/ (2026-12): base_url is
+        // https://api.deepseek.com, models deepseek-flash / deepseek-v4-pro.
+        baseUrl: 'https://api.deepseek.com',
+        models: ['deepseek-flash', 'deepseek-v4-pro'],
     },
     ollama: {
         label: 'Ollama (local)',
@@ -129,16 +131,24 @@ const llmConfig = ref<LLMConfig>({
     api_key: '',
     base_url: '',
     temperature: 0.7,
-    max_tokens: 2048,
+    max_tokens: 4096,
 })
 
 const currentPreset = computed(() => PROVIDER_PRESETS[llmConfig.value.provider] ?? null)
+const isDeepSeek = computed(() =>
+    llmConfig.value.provider === 'deepseek'
+    || llmConfig.value.base_url.includes('api.deepseek.com'),
+)
 
 /** Switching provider resets base URL / model only when they were still a preset default. */
 function onProviderChange() {
     const preset = PROVIDER_PRESETS[llmConfig.value.provider]
     if (!preset) return
-    const knownBaseUrls = Object.values(PROVIDER_PRESETS).map(p => p.baseUrl)
+    // Include legacy preset URLs so switching away from an old value still resets.
+    const knownBaseUrls = [
+        ...Object.values(PROVIDER_PRESETS).map(p => p.baseUrl),
+        'https://api.deepseek.com/v1',
+    ]
     if (!llmConfig.value.base_url || knownBaseUrls.includes(llmConfig.value.base_url)) {
         llmConfig.value.base_url = preset.baseUrl
     }
@@ -773,6 +783,11 @@ defineExpose({ open: openPanel, close: closePanel })
                         服务端：<template v-if="serverConfig.source === 'env'">环境变量注入</template><template v-else-if="serverConfig.model">{{ serverConfig.provider }} / {{ serverConfig.model }}<template v-if="serverConfig.has_api_key">（key 已存）</template></template><template v-else>未配置</template>
                     </p>
                     <p v-if="serverMsg" class="settings-note">{{ serverMsg }}</p>
+                    <p v-if="isDeepSeek" class="settings-note">
+                        DeepSeek 使用 <code>deepseek-flash</code>（推荐）或 <code>deepseek-v4-pro</code>；
+                        Luigi 请求固定关闭思考模式，保证工具调用（生成 / 编译 / 烧录提议）稳定且响应更快，
+                        此时 Temperature 生效；思考模式默认开启且需在后续请求回传 reasoning_content，与当前对话历史不兼容。
+                    </p>
                     <p class="settings-note">
                         LLM 模式使用自然语言理解获得更自然的回答。
                         「保存到服务端」后 API key 仅存于后端内存（重启失效），无需每次请求携带；
