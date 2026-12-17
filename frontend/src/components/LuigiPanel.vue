@@ -108,6 +108,21 @@ const inputText = ref('')
 const messages = ref<ChatMessage[]>([])
 let msgSeq = 0
 
+// ---- Copy / multi-select forward ----
+const selectMode = ref(false)
+/** Ids of messages checked in multi-select mode. */
+const selectedIds = ref<number[]>([])
+/** Message whose text was just copied (shows ✓ for a moment). */
+const copiedId = ref<number | null>(null)
+const toast = ref('')
+let toastTimer: number | undefined
+let copyTimer: number | undefined
+
+const selectedCount = computed(() => selectedIds.value.length)
+const allSelected = computed(
+    () => messages.value.length > 0 && selectedIds.value.length === messages.value.length,
+)
+
 // ---- LLM Configuration ----
 interface LLMConfig {
     enabled: boolean
@@ -667,14 +682,142 @@ onMounted(() => {
     reduceMotion.value = window.matchMedia('(prefers-reduced-motion: reduce)').matches
     loadPersisted()
     nextTick(autoGrow)
+    window.addEventListener('keydown', onGlobalKeydown)
 })
 
 onUnmounted(() => {
     clearTimers()
+    if (toastTimer) clearTimeout(toastTimer)
+    if (copyTimer) clearTimeout(copyTimer)
+    window.removeEventListener('keydown', onGlobalKeydown)
 })
+
+// Keep selection consistent with the live message list; exit when closed.
+watch(() => messages.value.map(m => m.id), ids => {
+    const alive = new Set(ids)
+    selectedIds.value = selectedIds.value.filter(id => alive.has(id))
+    if (!ids.length) selectMode.value = false
+})
+watch(open, v => { if (!v) exitSelectMode() })
 
 const canSend = computed(() => inputText.value.trim().length > 0 && !busy.value)
 const hasMessages = computed(() => messages.value.length > 0)
+
+// ---- Copy / multi-select forward ----
+const ROLE_LABEL: Record<ChatMessage['role'], string> = {
+    user: '你',
+    assistant: 'Luigi',
+    notice: '提示',
+}
+
+async function writeClipboard(text: string): Promise<boolean> {
+    try {
+        if (navigator.clipboard?.writeText) {
+            await navigator.clipboard.writeText(text)
+            return true
+        }
+    } catch { /* fall through to legacy path (insecure origin / denied) */ }
+    try {
+        const ta = document.createElement('textarea')
+        ta.value = text
+        ta.setAttribute('readonly', '')
+        ta.style.position = 'fixed'
+        ta.style.top = '-1000px'
+        ta.style.opacity = '0'
+        document.body.appendChild(ta)
+        ta.select()
+        const ok = document.execCommand('copy')
+        document.body.removeChild(ta)
+        return ok
+    } catch {
+        return false
+    }
+}
+
+function showToast(text: string) {
+    toast.value = text
+    if (toastTimer) clearTimeout(toastTimer)
+    toastTimer = window.setTimeout(() => { toast.value = '' }, 1600)
+}
+
+async function copyMessage(msg: ChatMessage) {
+    const ok = await writeClipboard(msg.text)
+    if (!ok) {
+        showToast('复制失败，请检查剪贴板权限')
+        return
+    }
+    copiedId.value = msg.id
+    if (copyTimer) clearTimeout(copyTimer)
+    copyTimer = window.setTimeout(() => {
+        if (copiedId.value === msg.id) copiedId.value = null
+    }, 1400)
+}
+
+function enterSelectMode() {
+    if (!messages.value.length) return
+    selectMode.value = true
+    selectedIds.value = []
+}
+
+function exitSelectMode() {
+    selectMode.value = false
+    selectedIds.value = []
+}
+
+function isSelected(id: number): boolean {
+    return selectedIds.value.includes(id)
+}
+
+function toggleSelect(id: number) {
+    const i = selectedIds.value.indexOf(id)
+    if (i >= 0) selectedIds.value.splice(i, 1)
+    else selectedIds.value.push(id)
+}
+
+function toggleSelectAll() {
+    selectedIds.value = allSelected.value ? [] : messages.value.map(m => m.id)
+}
+
+function selectedMessages(): ChatMessage[] {
+    return messages.value.filter(m => selectedIds.value.includes(m.id))
+}
+
+function formatTranscript(msgs: ChatMessage[], forQuote: boolean): string {
+    return msgs.map(m => {
+        const tag = `[${ROLE_LABEL[m.role]}] `
+        return forQuote
+            ? `> ${tag}${m.text.replace(/\n/g, '\n> ')}`
+            : `${tag}${m.text}`
+    }).join(forQuote ? '\n' : '\n\n')
+}
+
+async function copySelected() {
+    const picked = selectedMessages()
+    if (!picked.length) return
+    const ok = await writeClipboard(formatTranscript(picked, false))
+    showToast(ok ? `已复制 ${picked.length} 条会话内容` : '复制失败，请检查剪贴板权限')
+}
+
+/** Forward checked messages into the composer as a quoted block for follow-up. */
+function forwardSelected() {
+    const picked = selectedMessages()
+    if (!picked.length) return
+    const block = `转发内容：\n${formatTranscript(picked, true)}\n\n`
+    const cur = inputText.value.trim()
+    inputText.value = cur ? `${cur}\n\n${block}` : block
+    exitSelectMode()
+    nextTick(() => {
+        autoGrow()
+        const el = inputRef.value
+        el?.focus()
+        el?.setSelectionRange(el.value.length, el.value.length)
+    })
+    showToast(`已转发 ${picked.length} 条到输入框`)
+}
+
+function onGlobalKeydown(e: KeyboardEvent) {
+    if (e.key === 'Escape' && selectMode.value) exitSelectMode()
+}
 
 /**
  * Hide the "你 / Luigi + time" label when the previous message is from the
@@ -762,7 +905,21 @@ defineExpose({ open: openPanel, close: closePanel })
                 <span>HW2C Studio 助手</span>
             </div>
             <div class="luigi-acts">
-                <!-- Order: settings → read (scroll to latest) → view (resize) → exit (close). -->
+                <!-- Order: select → settings → read (scroll to latest) → view (resize) → exit (close). -->
+                <button
+                    class="icon-btn"
+                    type="button"
+                    :title="selectMode ? '退出多选' : '多选消息'"
+                    :aria-label="selectMode ? '退出多选' : '多选消息'"
+                    :class="{ active: selectMode }"
+                    :disabled="!hasMessages"
+                    @click="selectMode ? exitSelectMode() : enterSelectMode()"
+                >
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                        <rect x="3" y="5" width="5" height="5" rx="1" />
+                        <path d="M12 7h9M3 14h5v5H3zM12 16h9" />
+                    </svg>
+                </button>
                 <button
                     class="icon-btn"
                     type="button"
@@ -815,6 +972,24 @@ defineExpose({ open: openPanel, close: closePanel })
                 </button>
             </div>
         </header>
+
+        <!-- Multi-select action bar -->
+        <div v-if="selectMode" class="select-bar">
+            <span class="select-count">已选 {{ selectedCount }} 条</span>
+            <button class="sel-act" type="button" @click="toggleSelectAll">
+                {{ allSelected ? '取消全选' : '全选' }}
+            </button>
+            <span class="select-spacer"></span>
+            <button class="sel-act" type="button" :disabled="!selectedCount" @click="copySelected">复制</button>
+            <button
+                class="sel-act primary"
+                type="button"
+                :disabled="!selectedCount"
+                title="转发到输入框，可补充说明后发送"
+                @click="forwardSelected"
+            >转发</button>
+            <button class="sel-act" type="button" @click="exitSelectMode">取消</button>
+        </div>
 
         <!-- LLM Settings Panel -->
         <div v-if="showSettings" class="llm-settings-panel">
@@ -916,8 +1091,45 @@ defineExpose({ open: openPanel, close: closePanel })
                 v-for="(msg, index) in messages"
                 :key="msg.id"
                 class="luigi-msg"
-                :class="[msg.role, msg.noticeLevel || '']"
+                :class="[
+                    msg.role, msg.noticeLevel || '',
+                    { selectable: selectMode, selected: selectMode && isSelected(msg.id) },
+                ]"
+                @click="selectMode && toggleSelect(msg.id)"
             >
+                <!-- Multi-select checkbox -->
+                <button
+                    v-if="selectMode"
+                    class="msg-check"
+                    :class="{ on: isSelected(msg.id) }"
+                    type="button"
+                    :aria-pressed="isSelected(msg.id)"
+                    :aria-label="isSelected(msg.id) ? '取消选择这条消息' : '选择这条消息'"
+                    @click.stop="toggleSelect(msg.id)"
+                >
+                    <svg v-if="isSelected(msg.id)" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                        <path d="M5 12l5 5 9-10" />
+                    </svg>
+                </button>
+                <!-- Quick copy -->
+                <button
+                    v-if="!selectMode"
+                    class="msg-copy"
+                    :class="{ copied: copiedId === msg.id }"
+                    type="button"
+                    :title="copiedId === msg.id ? '已复制' : '复制消息'"
+                    :aria-label="copiedId === msg.id ? '已复制' : '复制消息'"
+                    @click.stop="copyMessage(msg)"
+                >
+                    <svg v-if="copiedId === msg.id" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                        <path d="M5 12l5 5 9-10" />
+                    </svg>
+                    <svg v-else viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                        <rect x="9" y="9" width="11" height="11" rx="2" />
+                        <path d="M5 15V5a2 2 0 0 1 2-2h10" />
+                    </svg>
+                </button>
+
                 <!-- Notice card: not something Luigi said — left color bar, stays visible -->
                 <template v-if="msg.role === 'notice'">
                     <div class="n-head">
@@ -989,6 +1201,9 @@ defineExpose({ open: openPanel, close: closePanel })
                 <div class="msg-body typing"><span class="dot"></span><span class="dot"></span><span class="dot"></span></div>
             </div>
         </div>
+
+        <!-- Transient action feedback (copy / forward) -->
+        <div v-if="toast" class="luigi-toast" role="status">{{ toast }}</div>
 
         <!-- Composer: one card — input + buttons share one border -->
         <div class="luigi-foot">
@@ -1296,7 +1511,39 @@ defineExpose({ open: openPanel, close: closePanel })
     transition: all .15s;
 }
 .icon-btn:hover { color: var(--text); background: var(--bg-input); }
+.icon-btn:disabled { opacity: .35; cursor: not-allowed; }
+.icon-btn:disabled:hover { color: var(--text-dim); background: transparent; }
+.icon-btn.active {
+    color: var(--green);
+    background: rgba(16, 185, 129, .12);
+    border-color: rgba(16, 185, 129, .35);
+}
 .icon-btn svg { width: 15px; height: 15px; display: block; }
+
+/* ---- Multi-select action bar ---- */
+.select-bar {
+    display: flex; align-items: center; gap: 6px;
+    padding: 6px 12px;
+    border-bottom: 1px solid var(--border);
+    background: var(--bg-input);
+    font-size: 11.5px; color: var(--text-dim);
+}
+.select-count { font-weight: 600; color: var(--text); margin-right: 2px; }
+.select-spacer { flex: 1; }
+.sel-act {
+    padding: 3px 9px;
+    border: 1px solid var(--border); border-radius: 5px;
+    background: var(--bg-card); color: var(--text-dim);
+    font-size: 11.5px; font-weight: 500; cursor: pointer;
+    transition: all .15s;
+}
+.sel-act:hover:not(:disabled) { color: var(--text); border-color: var(--accent); }
+.sel-act.primary {
+    background: var(--green); border-color: var(--green);
+    color: #fff; font-weight: 600;
+}
+.sel-act.primary:hover:not(:disabled) { background: #059669; border-color: #059669; color: #fff; }
+.sel-act:disabled { opacity: .4; cursor: not-allowed; }
 .icon-btn.has-new { position: relative; color: var(--green); }
 .icon-btn.has-new::after {
     content: ""; position: absolute; top: 3px; right: 3px;
@@ -1341,7 +1588,7 @@ defineExpose({ open: openPanel, close: closePanel })
     background: rgba(16, 185, 129, .08);
 }
 
-.luigi-msg { display: flex; flex-direction: column; gap: 4px; }
+.luigi-msg { position: relative; display: flex; flex-direction: column; gap: 4px; }
 .msg-who {
     font-size: 11px; font-weight: 600; color: var(--text-dim);
     display: flex; align-items: baseline; gap: 6px;
@@ -1365,6 +1612,60 @@ defineExpose({ open: openPanel, close: closePanel })
     border-color: rgba(59, 130, 246, .35);
 }
 .luigi-msg.assistant .msg-body { align-self: flex-start; }
+
+/* ---- Quick copy button on every message ---- */
+.msg-copy {
+    position: absolute; top: 2px; right: 2px;
+    display: inline-flex; align-items: center; justify-content: center;
+    width: 20px; height: 20px; padding: 0;
+    border: 1px solid transparent; border-radius: 5px;
+    background: transparent; color: var(--text-dim);
+    cursor: pointer; opacity: .45;
+    transition: opacity .15s, color .15s, background .15s, border-color .15s;
+}
+.msg-copy svg { width: 13px; height: 13px; display: block; }
+.luigi-msg:hover .msg-copy, .msg-copy:focus-visible { opacity: 1; }
+.msg-copy:hover { color: var(--text); background: var(--bg-card); border-color: var(--border); }
+.msg-copy.copied { opacity: 1; color: var(--green); }
+.luigi-msg.user .msg-body { padding-right: 30px; }
+.luigi-msg.notice .n-head { padding-right: 24px; }
+
+/* ---- Multi-select mode ---- */
+.luigi-msg.selectable { padding-left: 24px; cursor: pointer; }
+.luigi-msg.selectable.notice { padding-left: 30px; }
+.luigi-msg.selectable:hover:not(.notice) .msg-body { border-color: rgba(59, 130, 246, .55); }
+.luigi-msg.selectable.selected .msg-body {
+    border-color: var(--accent);
+    box-shadow: 0 0 0 1px rgba(59, 130, 246, .35);
+}
+.luigi-msg.selectable.notice:hover { border-color: rgba(59, 130, 246, .55); }
+.luigi-msg.selectable.selected.notice { border-color: var(--accent); }
+.luigi-msg.selectable .luigi-card { pointer-events: none; }
+.luigi-msg.selectable .msg-copy { display: none; }
+.msg-check {
+    position: absolute; left: 0; top: 3px;
+    display: grid; place-items: center;
+    width: 16px; height: 16px; padding: 0;
+    border: 1.5px solid var(--text-dim); border-radius: 4px;
+    background: transparent; color: #fff; cursor: pointer;
+    transition: all .12s;
+}
+.msg-check svg { width: 11px; height: 11px; display: block; }
+.msg-check:hover { border-color: var(--accent); }
+.msg-check.on { background: var(--accent); border-color: var(--accent); }
+.luigi-msg.notice .msg-check { top: 11px; left: 8px; }
+
+/* ---- Toast ---- */
+.luigi-toast {
+    position: absolute; left: 50%; bottom: 98px;
+    transform: translateX(-50%);
+    padding: 5px 12px; border-radius: 99px;
+    background: rgba(15, 20, 30, .94); color: var(--text);
+    border: 1px solid var(--border);
+    font-size: 11.5px; white-space: nowrap; z-index: 6;
+    pointer-events: none;
+    box-shadow: 0 4px 16px rgba(0, 0, 0, .35);
+}
 
 /* Typing indicator */
 .msg-body.typing { display: flex; gap: 4px; padding: 12px 14px; }
