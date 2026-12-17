@@ -20,6 +20,66 @@ export interface ParseResponse {
     project?:    ProjectInfo
     bind?:       BindInfo
     warning?:    string
+    /** Flattened EasyEDA Pro schematic scene (present for .epro2 uploads) */
+    schematic?:  SchematicScene | null
+}
+
+// ---- EasyEDA Pro schematic preview scene ----
+
+export interface SchematicText {
+    t: 'text'
+    x: number
+    y: number
+    text: string
+    rot: number
+    size: number
+    anchor: string
+}
+
+export interface SchematicPoly {
+    t: 'poly'
+    pts: number[][]
+    closed: boolean
+    fill: boolean
+}
+
+export interface SchematicRect { t: 'rect'; x: number; y: number; w: number; h: number }
+export interface SchematicCircle { t: 'circle'; cx: number; cy: number; r: number }
+export interface SchematicLine { t: 'line'; x1: number; y1: number; x2: number; y2: number }
+
+export type SchematicPrim =
+    | SchematicText | SchematicPoly | SchematicRect | SchematicCircle | SchematicLine
+
+export interface SchematicComponent {
+    ref: string
+    value: string
+    power: string
+    prims: SchematicPrim[]
+    texts: SchematicText[]
+}
+
+export interface SchematicWire {
+    net: string
+    /** [x1, y1, x2, y2] per segment, in sheet coordinates */
+    segs: number[][]
+}
+
+export interface SchematicLabel {
+    text: string
+    x: number
+    y: number
+    rot: number
+    size: number
+}
+
+export interface SchematicScene {
+    title?: string
+    bounds: { minX: number; minY: number; maxX: number; maxY: number }
+    components: SchematicComponent[]
+    wires: SchematicWire[]
+    labels: SchematicLabel[]
+    stats?: { components: number; wires: number; nets: number; pins: number }
+    notes?: string[]
 }
 
 export interface ProjectInfo {

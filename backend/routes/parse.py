@@ -10,6 +10,7 @@ sys.path.insert(0, str(_HW2C_ROOT))
 
 from fastapi import APIRouter, File, UploadFile
 
+from services.epro2_parser import Epro2Error, parse_epro2
 from services.flash_service import safe_message
 from services.parse_service import (
     _extract_connections,
@@ -46,9 +47,26 @@ async def parse_netlist(
     from parser.pipeline import run_pipeline
 
     # Read uploaded files
-    netlist_text = await _safe_read(netlist)
-    if not netlist_text:
+    raw_netlist = await netlist.read()
+    if not raw_netlist:
         return ParseResponse(status="error", warning="Empty or unreadable netlist file")
+
+    schematic = None
+    filename = (netlist.filename or "").lower()
+    if filename.endswith(".epro2") or raw_netlist[:4] == b"PK\x03\x04":
+        # EasyEDA Pro project archive: rebuild an .enet netlist from the
+        # schematic geometry and keep the scene for the schematic preview.
+        try:
+            parsed = parse_epro2(raw_netlist)
+        except Epro2Error as exc:
+            return ParseResponse(
+                status="error",
+                warning=safe_message(f"EasyEDA project parse failed: {exc}"),
+            )
+        netlist_text = parsed["enet_json"]
+        schematic = parsed["schematic"]
+    else:
+        netlist_text = raw_netlist.decode("utf-8", errors="replace")
 
     bom_text = await _safe_read(bom)
 
@@ -195,4 +213,5 @@ async def parse_netlist(
         params_yaml=params_yaml,
         pubsub_yaml=pubsub_yaml,
         warning=warning,
+        schematic=schematic,
     )

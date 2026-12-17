@@ -11,6 +11,7 @@ import { useBindModel } from './composables/useBindModel'
 import FileUpload from './components/FileUpload.vue'
 import TopologyGraph from './components/TopologyGraph.vue'
 import PinChip from './components/PinChip.vue'
+import SchematicPreview from './components/SchematicPreview.vue'
 import PeripheralList from './components/PeripheralList.vue'
 import PeripheralConfig from './components/PeripheralConfig.vue'
 import TaskAllocator from './components/TaskAllocator.vue'
@@ -115,7 +116,7 @@ async function luigiImportUrl(url: string): Promise<string> {
 }
 
 /** Active tab: 0=Hardware, 1=Tasks, 2=Bind, 3=Behavior, 4=YAML */
-const activeTab = ref<'chip' | 'clock' | 'bank' | 'tasks' | 'bind' | 'behavior' | 'yaml'>('chip')
+const activeTab = ref<'chip' | 'schematic' | 'clock' | 'bank' | 'tasks' | 'bind' | 'behavior' | 'yaml'>('chip')
 
 // ---- Six-layer YAML: three layers have structured models; components/params/pubsub are raw YAML for now ----
 const {
@@ -249,6 +250,11 @@ async function handleParse(netlistFile: File, bomFile?: File) {
         }
         results.value = data
         results.value.clock = data.clock ?? undefined
+        if (data.schematic) {
+            activeTab.value = 'schematic'
+        } else if (activeTab.value === 'schematic') {
+            activeTab.value = 'chip'
+        }
 
         // Load three-layer YAML into respective models
         loadHw(data.hardware_yaml || data.yaml)
@@ -726,6 +732,11 @@ cd hw2c && pip install -e .</code></pre>
                         @click="activeTab = 'chip'"
                     >Chip</button>
                     <button
+                        v-if="results.schematic"
+                        :class="['tab-btn', { active: activeTab === 'schematic' }]"
+                        @click="activeTab = 'schematic'"
+                    >Schematic</button>
+                    <button
                         :class="['tab-btn', { active: activeTab === 'clock' }]"
                         @click="activeTab = 'clock'"
                         :disabled="!results"
@@ -791,6 +802,14 @@ cd hw2c && pip install -e .</code></pre>
                         :selected-index="selectedPeriIdx"
                         @select="handleSelectPeripheral"
                         @remove="handleRemovePeripheral"
+                    />
+                </div>
+
+                <!-- Tab: Schematic preview (EasyEDA Pro .epro2 only) -->
+                <div v-show="activeTab === 'schematic'" class="tab-content">
+                    <SchematicPreview
+                        v-if="results.schematic"
+                        :scene="results.schematic"
                     />
                 </div>
 

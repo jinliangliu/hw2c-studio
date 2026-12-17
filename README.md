@@ -47,6 +47,7 @@ flowchart LR
 | **Luigi 助手** | 读工作区答配置问题；提议生成固件 / 下载 YAML / 编译 / 烧录，确认卡闸门后才执行；支持接入 OpenAI 兼容大模型 |
 | **插件市场** | 内置 hw2c examples 插件库（模块 / 驱动 / 业务分类），按需加载到工作区 |
 | **引擎检测** | hw2c 仓库、Python、ARM 工具链、pyOCD 状态巡检 + 安装引导 |
+| **嘉立创工程导入** | 直接上传 EasyEDA Pro `.epro2`，从原理图几何重建网表并生成硬件模型；Schematic 标签页提供 SVG 原理图预览（滚轮缩放、拖拽平移） |
 
 ## 路线图
 
@@ -61,6 +62,7 @@ timeline
         编译 / 烧录 : 异步构建轮询 + 烧录计划与回读校验
         在线调试 : pyOCD GDB server + GDB/MI 客户端（断点 / 运行控制 / PC）
         外网导入 : 链接探测 → 确认卡 → 临时目录下载解压 → 六层 YAML 载入
+        嘉立创工程导入 : .epro2 直接解析 + 原理图 SVG 预览（缩放 / 平移）
     section 规划中
         调试控制台 : 前端接入会话 / 断点 / SSE 输出
         RTT 控制台 : 目标端 RTT 缓冲解析
@@ -104,7 +106,7 @@ scripts/deploy_backend.sh run        # 前台运行（供 systemd / docker 使�
 
 | 方法 | 路径 | 说明 |
 |------|------|------|
-| POST | `/api/parse` | 上传网表 + BOM，返回结构化数据与六层 YAML |
+| POST | `/api/parse` | 上传网表 + BOM（或嘉立创 EDA `.epro2` 工程），返回结构化数据、六层 YAML；`.epro2` 额外返回 `schematic` 场景 |
 | POST | `/api/generate` | 提交六层 YAML，返回固件工程 ZIP |
 | POST | `/api/assistant/chat` | Luigi 对话（规则引擎 / LLM + 工具调用） |
 | GET·PUT·DELETE | `/api/assistant/config` | 服务端 LLM 配置（api_key 只写不读） |

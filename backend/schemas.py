@@ -1,5 +1,5 @@
 """Pydantic models for HW2C Studio API request/response."""
-from typing import List, Optional
+from typing import Any, Dict, List, Optional
 from pydantic import BaseModel, ConfigDict, Field
 
 
@@ -189,3 +189,5 @@ class ParseResponse(BaseModel):
     params_yaml: str = ""
     pubsub_yaml: str = ""
     warning: Optional[str] = None
+    # Flattened EasyEDA Pro schematic scene when an .epro2 project is uploaded.
+    schematic: Optional[Dict[str, Any]] = None

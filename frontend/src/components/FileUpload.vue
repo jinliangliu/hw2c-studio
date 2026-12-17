@@ -12,7 +12,7 @@ const emit = defineEmits<{
 
 const hint = computed(() => {
     if (props.results) return `${props.results.pins.length} pins, ${props.results.peripherals.length} peripherals`
-    return 'Drop .enet + .csv files here, or click to browse'
+    return 'Drop .epro2 / .enet + .csv files here, or click to browse'
 })
 
 </script>
@@ -26,21 +26,21 @@ const hint = computed(() => {
         @drop.prevent="(e: DragEvent) => {
             const files = e.dataTransfer?.files
             if (!files?.length) return
-            const netlist = [...files].find(f => f.name.endsWith('.enet') || f.name.endsWith('.net'))
+            const netlist = [...files].find(f => f.name.endsWith('.epro2') || f.name.endsWith('.epru') || f.name.endsWith('.enet') || f.name.endsWith('.net'))
             const bom = [...files].find(f => f.name.endsWith('.csv'))
             if (netlist) emit('parse', netlist, bom)
         }"
     >
         <input
             type="file"
-            accept=".enet,.net,.csv"
+            accept=".epro2,.epru,.enet,.net,.csv"
             multiple
             hidden
             @change="(e: Event) => {
                 const files = (e.target as HTMLInputElement).files
                 if (!files?.length) return
                 const arr = [...files]
-                const netlist = arr.find(f => f.name.endsWith('.enet') || f.name.endsWith('.net'))
+                const netlist = arr.find(f => f.name.endsWith('.epro2') || f.name.endsWith('.epru') || f.name.endsWith('.enet') || f.name.endsWith('.net'))
                 const bom = arr.find(f => f.name.endsWith('.csv'))
                 if (netlist) emit('parse', netlist, bom)
             }"
@@ -54,7 +54,7 @@ const hint = computed(() => {
             </div>
             <p class="dropzone-hint">{{ hint }}</p>
             <p class="dropzone-sub" v-if="!results">
-                Supported: EasyEDA Pro .enet, KiCad .net
+                Supported: EasyEDA Pro .epro2 / .enet, KiCad .net
             </p>
         </div>
     </label>
