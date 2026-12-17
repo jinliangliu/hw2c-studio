@@ -2242,8 +2242,8 @@ defineExpose({ open: openPanel, close: closePanel })
 /* ============ Drawer ============ */
 .luigi-drawer {
     position: fixed; right: 20px; bottom: 20px; z-index: 55;
-    width: 400px; max-width: calc(100vw - 40px);
-    height: min(620px, calc(100vh - 40px));
+    width: 480px; max-width: calc(100vw - 40px);
+    height: min(720px, calc(100vh - 40px));
     display: flex; flex-direction: column;
     background: var(--bg-card);
     border: 1px solid var(--border);
@@ -2251,11 +2251,32 @@ defineExpose({ open: openPanel, close: closePanel })
     overflow: hidden;
     transition: width .18s ease, height .18s ease;
     box-shadow: 0 8px 32px rgba(0, 0, 0, .4);
+    color-scheme: dark;
 }
 .luigi-drawer.expanded {
-    width: min(760px, calc(100vw - 40px));
-    height: calc(100vh - 76px);
+    width: min(860px, calc(100vw - 40px));
+    height: calc(100vh - 48px);
 }
+
+/* Scrollbars inside the drawer: dark translucent thumb on transparent track so
+   the native light bars of the OS don't cut a white stripe into the panel. */
+.luigi-drawer * {
+    scrollbar-width: thin;
+    scrollbar-color: rgba(148, 163, 184, .3) transparent;
+}
+.luigi-drawer ::-webkit-scrollbar { width: 10px; height: 10px; }
+.luigi-drawer ::-webkit-scrollbar-track { background: transparent; }
+.luigi-drawer ::-webkit-scrollbar-thumb {
+    background: rgba(148, 163, 184, .28);
+    border-radius: 6px;
+    border: 2px solid transparent;
+    background-clip: content-box;
+}
+.luigi-drawer ::-webkit-scrollbar-thumb:hover {
+    background: rgba(148, 163, 184, .48);
+    background-clip: content-box;
+}
+.luigi-drawer ::-webkit-scrollbar-corner { background: transparent; }
 
 /* ---- Header ---- */
 .luigi-head {

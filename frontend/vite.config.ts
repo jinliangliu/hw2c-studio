@@ -8,7 +8,7 @@ const apiTarget = process.env.VITE_API_PROXY_TARGET || 'http://127.0.0.1:6000'
 
 export default defineConfig({
     plugins: [vue()],
-    base: '/hw2c-web/',
+    base: '/hw2c-studio/',
     server: {
         port: 5173,
         proxy: {

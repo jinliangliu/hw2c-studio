@@ -82,14 +82,14 @@ uvicorn app:app --reload --port 8000
 
 # 前端
 cd frontend && npm install && npm run dev
-# 打开 http://localhost:5173/hw2c-web/（Vite base 为 /hw2c-web/）
+# 打开 http://localhost:5173/hw2c-studio/（Vite base 为 /hw2c-studio/）
 # /api 代理默认指向 http://127.0.0.1:6000（部署脚本端口），
 # 后端在其它端口时：VITE_API_PROXY_TARGET=http://127.0.0.1:6001 npm run dev
 ```
 
 ### Windows 一键启动
 
-双击 `scripts\start_studio.bat`（或在终端执行）：自动检查/创建 `backend\.venv` 与 `frontend\node_modules`、结束占用端口的旧实例、分别在新的控制台窗口启动后端（默认 `6001`）与前端（`5173`），健康检查通过后自动打开 http://localhost:5173/hw2c-web/ 。
+双击 `scripts\start_studio.bat`（或在终端执行）：自动检查/创建 `backend\.venv` 与 `frontend\node_modules`、结束占用端口的旧实例、分别在新的控制台窗口启动后端（默认 `6001`）与前端（`5173`），健康检查通过后自动打开 http://localhost:5173/hw2c-studio/ 。
 
 - 自定义后端端口：`scripts\start_studio.bat start 6002`
 - 停止服务：`scripts\stop_studio.bat`（或关闭后端/前端两个控制台窗口）

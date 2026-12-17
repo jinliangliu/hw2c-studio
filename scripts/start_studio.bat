@@ -105,9 +105,9 @@ exit /b 1
 :backend_up
 echo [studio] Backend is ready.
 ping -n 3 127.0.0.1 >nul
-start "" "http://localhost:%FE_PORT%/hw2c-web/"
+start "" "http://localhost:%FE_PORT%/hw2c-studio/"
 echo.
-echo   UI       : http://localhost:%FE_PORT%/hw2c-web/
+echo   UI       : http://localhost:%FE_PORT%/hw2c-studio/
 echo   API      : http://127.0.0.1:%PORT%
 echo   Logs     : see the "HW2C Backend" / "HW2C Frontend" console windows
 echo   Stop     : run scripts\stop_studio.bat or close the two windows
