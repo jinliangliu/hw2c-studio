@@ -390,3 +390,157 @@ def test_chat_run_build_tool_budget(monkeypatch) -> None:
     ]
     assert any('"compile_check": "passed"' in t for t in tool_outputs)
     assert any("budget exhausted" in t for t in tool_outputs)
+
+
+# ---------------------------------------------------------------------------
+# Streaming progress + resumable task loop
+# ---------------------------------------------------------------------------
+
+def _parse_sse(raw: str):
+    events = []
+    for block in raw.split("\n\n"):
+        if not block.strip():
+            continue
+        name, data_lines = "message", []
+        for line in block.splitlines():
+            if line.startswith("event:"):
+                name = line.split(":", 1)[1].strip()
+            elif line.startswith("data:"):
+                data_lines.append(line.split(":", 1)[1].strip())
+        events.append((name, json.loads("\n".join(data_lines))))
+    return events
+
+
+def test_chat_stream_emits_progress_and_final(monkeypatch) -> None:
+    from fastapi.testclient import TestClient
+    from app import app
+
+    validation_call = {
+        "content": "",
+        "tool_calls": [{
+            "id": "call_v",
+            "type": "function",
+            "function": {
+                "name": "run_validation",
+                "arguments": json.dumps({"task_yaml": "app_tasks: []\n"}, ensure_ascii=False),
+            },
+        }],
+    }
+    valid_apply = _tool_call_payload(
+        json.dumps({"summary": "清空任务", "task_yaml": "app_tasks: []\n"}, ensure_ascii=False),
+        content="我先用引擎校验，再提交配置。",
+    )
+    fake, _calls = _fake_call_sequence([validation_call, valid_apply])
+    monkeypatch.setattr("services.luigi_agent.call_llm", fake)
+
+    with TestClient(app) as client:
+        with client.stream("POST", "/api/assistant/chat/stream", json={
+            "message": "把任务清空",
+            "workspace": {"has_yaml": True, "yaml_layers": {"task": "app_tasks: []\n"}},
+            "llm_config": {"provider": "deepseek", "api_key": "test"},
+        }) as resp:
+            assert resp.status_code == 200
+            assert resp.headers["content-type"].startswith("text/event-stream")
+            raw = "".join(resp.iter_text())
+
+    events = _parse_sse(raw)
+    names = [n for n, _ in events]
+    assert "progress" in names
+    assert names[-1] == "final"
+    statuses = [
+        d["text"] for n, d in events
+        if n == "progress" and d.get("type") == "status"
+    ]
+    assert any("校验" in s for s in statuses)
+    steps = [
+        d["step"] for n, d in events
+        if n == "progress" and d.get("type") == "step"
+    ]
+    assert [s["tool"] for s in steps] == ["run_validation", "apply_workspace_config"]
+    assert steps[0]["status"] == "ok" and steps[0]["duration_ms"] >= 0
+    final = events[-1][1]
+    assert final["mode"] == "llm"
+    assert final["proposal"]["action"] == "apply_config"
+    assert final["task"]["status"] == "awaiting_confirmation"
+    assert final["task"]["round"] == 1 and final["task"]["max_rounds"] == 3
+    assert [s["tool"] for s in final["task"]["steps"]] == [
+        "run_validation", "apply_workspace_config",
+    ]
+
+
+def test_task_auto_continues_in_next_round_after_repair_budget(monkeypatch) -> None:
+    from fastapi.testclient import TestClient
+    from app import app
+
+    bad = _tool_call_payload(
+        json.dumps({"summary": "改任务", "task_yaml": "app_tasks: bad\n"}, ensure_ascii=False),
+        content="我改了任务。",
+    )
+    good = _tool_call_payload(
+        json.dumps({"summary": "改任务", "task_yaml": "app_tasks: []\n"}, ensure_ascii=False),
+        content="已修正，提交配置。",
+    )
+    # Round 1: bad, bad, bad (2 repairs consumed, then give up → continue)
+    # Round 2: good proposal
+    fake, calls = _fake_call_sequence([bad, bad, bad, good])
+    monkeypatch.setattr("services.luigi_agent.call_llm", fake)
+    workspace = {"has_yaml": True, "yaml_layers": {"task": "app_tasks: []\n"}}
+    llm = {"provider": "deepseek", "api_key": "test"}
+
+    with TestClient(app) as client:
+        r1 = client.post("/api/assistant/chat", json={
+            "message": "改任务配置", "workspace": workspace, "llm_config": llm,
+        })
+        body1 = r1.json()
+        assert body1["mode"] == "llm"
+        assert body1["proposal"] is None
+        assert body1["task"]["status"] == "continue"
+        assert body1["task"]["round"] == 1
+        assert len(body1["task"]["steps"]) == 3
+        assert all(s["status"] == "error" for s in body1["task"]["steps"])
+        assert "仍存在这些错误" in body1["reply"]
+        assert len(calls) == 3
+
+        r2 = client.post("/api/assistant/chat", json={
+            "message": "改任务配置",
+            "workspace": workspace,
+            "llm_config": llm,
+            "task": body1["task"],
+            "continue_task": True,
+        })
+        body2 = r2.json()
+        assert body2["proposal"]["action"] == "apply_config"
+        assert body2["task"]["status"] == "awaiting_confirmation"
+        assert body2["task"]["round"] == 2
+        assert len(body2["task"]["steps"]) == 4
+        assert body2["task"]["steps"][-1]["status"] == "ok"
+        assert len(calls) == 4
+        prompt_msgs = [m for m in calls[3]["messages"] if m.get("role") == "user"]
+        assert any("【任务续跑】" in str(m.get("content")) for m in prompt_msgs)
+        assert any("改任务配置" in str(m.get("content")) for m in prompt_msgs)
+
+
+def test_continue_task_blocked_after_max_rounds_without_calling_llm(monkeypatch) -> None:
+    from fastapi.testclient import TestClient
+    from app import app
+
+    fake, calls = _fake_call_sequence(["不应被调用"])
+    monkeypatch.setattr("services.luigi_agent.call_llm", fake)
+
+    task = {
+        "id": "t1", "goal": "g", "round": 3, "max_rounds": 3,
+        "status": "continue", "steps": [], "next_hint": "继续",
+    }
+    with TestClient(app) as client:
+        resp = client.post("/api/assistant/chat", json={
+            "message": "继续",
+            "workspace": {"has_yaml": True, "yaml_layers": {"task": "app_tasks: []\n"}},
+            "llm_config": {"provider": "deepseek", "api_key": "test"},
+            "task": task,
+            "continue_task": True,
+        })
+    body = resp.json()
+    assert len(calls) == 0
+    assert body["mode"] == "llm"
+    assert body["task"]["status"] == "blocked"
+    assert "上限" in body["reply"]

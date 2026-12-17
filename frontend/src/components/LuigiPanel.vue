@@ -39,10 +39,30 @@ interface Proposal {
     params?: ProposalParams
 }
 
+interface AgentStep {
+    tool: string
+    label: string
+    status: 'ok' | 'error' | 'pending'
+    summary?: string
+    duration_ms?: number
+}
+
+interface AgentTask {
+    id: string
+    goal: string
+    round: number
+    max_rounds: number
+    status: 'running' | 'continue' | 'awaiting_confirmation' | 'done' | 'blocked'
+    steps: AgentStep[]
+    next_hint?: string
+}
+
 interface ChatMessage {
     id: number
     role: 'user' | 'assistant' | 'notice'
     text: string
+    /** Progress trace of tool calls executed by the agent for this reply. */
+    steps?: AgentStep[]
     /** When set, this assistant message carries an inline confirmation card. */
     proposal?: Proposal
     /** Confirmation card state: null = pending, 'confirmed' | 'cancelled' | 'done' */
@@ -107,6 +127,10 @@ const unseen = ref(false)
 const inputText = ref('')
 const messages = ref<ChatMessage[]>([])
 let msgSeq = 0
+
+// ---- Agent progress (live, while a turn is running) ----
+const liveSteps = ref<AgentStep[]>([])
+const liveStatus = ref('')
 
 // ---- Copy / multi-select forward ----
 const selectMode = ref(false)
@@ -412,6 +436,100 @@ function autoGrow() {
 }
 watch(inputText, () => nextTick(autoGrow))
 
+// ---- Agent request helpers: SSE stream with JSON fallback ----
+interface AgentFinal {
+    reply: string
+    proposal?: Proposal | null
+    task?: AgentTask
+    mode?: string
+}
+
+async function requestAgentClassic(body: Record<string, unknown>): Promise<AgentFinal> {
+    const resp = await fetch('/api/assistant/chat', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+    })
+    if (!resp.ok) {
+        const t = await resp.text()
+        throw new Error(`HTTP ${resp.status}: ${t.slice(0, 200)}`)
+    }
+    return await resp.json() as AgentFinal
+}
+
+function handleStreamEvent(name: string, data: any): AgentFinal | null {
+    if (name === 'progress') {
+        if (data?.type === 'status' && data.text) {
+            liveStatus.value = String(data.text)
+        } else if (data?.type === 'step' && data.step) {
+            liveSteps.value = [...liveSteps.value, data.step as AgentStep]
+            liveStatus.value = ''
+        }
+        return null
+    }
+    if (name === 'final') return data as AgentFinal
+    if (name === 'error') throw new Error(String(data?.message || '流式请求失败'))
+    return null
+}
+
+async function requestAgentStream(
+    body: Record<string, unknown>,
+    onUpdate?: () => void,
+): Promise<AgentFinal> {
+    const resp = await fetch('/api/assistant/chat/stream', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+    })
+    if (!resp.ok || !resp.body) {
+        const t = await resp.text().catch(() => '')
+        const err = Object.assign(new Error(`HTTP ${resp.status}: ${t.slice(0, 200)}`), { status: resp.status })
+        throw err
+    }
+    const reader = resp.body.getReader()
+    const decoder = new TextDecoder()
+    let buf = ''
+    let final: AgentFinal | null = null
+    while (true) {
+        const { value, done } = await reader.read()
+        if (done) break
+        buf += decoder.decode(value, { stream: true })
+        let idx: number
+        while ((idx = buf.indexOf('\n\n')) >= 0) {
+            const block = buf.slice(0, idx)
+            buf = buf.slice(idx + 2)
+            let evName = 'message'
+            const dataLines: string[] = []
+            for (const line of block.split(/\r?\n/)) {
+                if (line.startsWith('event:')) evName = line.slice(6).trim()
+                else if (line.startsWith('data:')) dataLines.push(line.slice(5).trim())
+            }
+            if (!dataLines.length) continue
+            const parsed = handleStreamEvent(evName, JSON.parse(dataLines.join('\n')))
+            if (parsed) final = parsed
+            onUpdate?.()
+        }
+    }
+    if (!final) throw new Error('响应流提前结束，未收到最终结果')
+    return final
+}
+
+async function requestAgent(
+    body: Record<string, unknown>,
+    onUpdate?: () => void,
+): Promise<AgentFinal> {
+    try {
+        return await requestAgentStream(body, onUpdate)
+    } catch (e: unknown) {
+        const status = (e as { status?: number } | null)?.status
+        // Older backend without /chat/stream → fall back to the JSON endpoint.
+        if (status === 404 || status === 405 || status === 501) {
+            return await requestAgentClassic(body)
+        }
+        throw e
+    }
+}
+
 // ---- Send message ----
 async function send() {
     const text = inputText.value.trim()
@@ -427,6 +545,8 @@ async function send() {
     if (wasAtBottom) nextTick(() => scrollToEnd(false))
     else unseen.value = true
     busy.value = true
+    liveSteps.value = []
+    liveStatus.value = '正在思考…'
 
     try {
         // Build request body with optional LLM config
@@ -471,22 +591,33 @@ async function send() {
             requestBody.conversation_history = history
         }
 
-        const resp = await fetch('/api/assistant/chat', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify(requestBody),
-        })
-        if (!resp.ok) {
-            const t = await resp.text()
-            throw new Error(`HTTP ${resp.status}: ${t.slice(0, 200)}`)
+        const followIfAtBottom = () => {
+            if (wasAtBottom && isAtBottom()) nextTick(() => scrollToEnd(false))
         }
-        const data = await resp.json()
+        let data = await requestAgent(requestBody, followIfAtBottom)
+        // Resumable task loop: the backend returns task.status === 'continue'
+        // when a round ended on a budget hard stop. Keep the same assistant
+        // reply (no extra user bubble) and continue until done/awaiting/blocked.
+        let rounds = 0
+        while (data.task && data.task.status === 'continue' && rounds < 5) {
+            rounds += 1
+            const contTask = data.task
+            liveStatus.value = `第 ${contTask.round}/${contTask.max_rounds} 轮预算用完，自动继续下一步…`
+            data = await requestAgent({
+                ...requestBody,
+                task: contTask,
+                continue_task: true,
+            }, followIfAtBottom)
+        }
+
         const msg: ChatMessage = {
             id: ++msgSeq,
             role: 'assistant',
             text: data.reply || '（没有回答）',
             at: nowIso(),
         }
+        const steps = data.task?.steps?.length ? data.task.steps : liveSteps.value
+        if (steps.length) msg.steps = steps.map(s => ({ ...s }))
         if (data.proposal) {
             msg.proposal = data.proposal
             msg.cardState = 'pending'
@@ -507,6 +638,8 @@ async function send() {
         addNotice(`没能联系上 Luigi 后端：${text}`, 'err')
     } finally {
         busy.value = false
+        liveSteps.value = []
+        liveStatus.value = ''
     }
 }
 
@@ -1157,6 +1290,26 @@ defineExpose({ open: openPanel, close: closePanel })
                     <div v-if="showWho(msg, index)" class="msg-who">Luigi <span class="msg-time">{{ fmtTime(msg.at) }}</span></div>
                     <div class="msg-body rich">{{ msg.text }}</div>
 
+                    <!-- Tool-call trace of the agent turn (collapsed unless a step failed) -->
+                    <details
+                        v-if="msg.steps && msg.steps.length"
+                        class="agent-trace"
+                        :open="msg.steps.some(s => s.status === 'error')"
+                    >
+                        <summary>
+                            <span class="trace-title">执行过程</span>
+                            <span class="trace-meta">{{ msg.steps.length }} 步<template v-if="msg.steps.some(s => s.status === 'error')"> · 含重试</template></span>
+                        </summary>
+                        <ol class="agent-steps">
+                            <li v-for="(s, i) in msg.steps" :key="i" :class="s.status">
+                                <span class="step-dot" aria-hidden="true"></span>
+                                <span class="step-label">{{ s.label }}</span>
+                                <span v-if="s.duration_ms != null" class="step-time">{{ (s.duration_ms / 1000).toFixed(1) }}s</span>
+                                <span v-if="s.summary" class="step-summary">{{ s.summary }}</span>
+                            </li>
+                        </ol>
+                    </details>
+
                     <!-- Inline confirmation card: shows what will change, confirm/cancel.
                          Title reflects current state — a resolved card must not still say 待确认. -->
                     <div v-if="msg.proposal" class="luigi-card" :class="msg.cardState">
@@ -1195,10 +1348,21 @@ defineExpose({ open: openPanel, close: closePanel })
                 </template>
             </div>
 
-            <!-- Busy indicator -->
+            <!-- Busy indicator + live progress timeline -->
             <div v-if="busy" class="luigi-msg assistant">
                 <div class="msg-who">Luigi</div>
-                <div class="msg-body typing"><span class="dot"></span><span class="dot"></span><span class="dot"></span></div>
+                <div class="msg-body typing">
+                    <span class="dot"></span><span class="dot"></span><span class="dot"></span>
+                    <span v-if="liveStatus" class="typing-status">{{ liveStatus }}</span>
+                </div>
+                <ol v-if="liveSteps.length" class="agent-steps live">
+                    <li v-for="(s, i) in liveSteps" :key="i" :class="s.status">
+                        <span class="step-dot" aria-hidden="true"></span>
+                        <span class="step-label">{{ s.label }}</span>
+                        <span v-if="s.duration_ms != null" class="step-time">{{ (s.duration_ms / 1000).toFixed(1) }}s</span>
+                        <span v-if="s.summary" class="step-summary">{{ s.summary }}</span>
+                    </li>
+                </ol>
             </div>
         </div>
 
@@ -1668,7 +1832,7 @@ defineExpose({ open: openPanel, close: closePanel })
 }
 
 /* Typing indicator */
-.msg-body.typing { display: flex; gap: 4px; padding: 12px 14px; }
+.msg-body.typing { display: flex; gap: 4px; padding: 12px 14px; align-items: center; flex-wrap: wrap; }
 .msg-body.typing .dot {
     width: 6px; height: 6px; border-radius: 50%;
     background: var(--text-dim);
@@ -1676,10 +1840,63 @@ defineExpose({ open: openPanel, close: closePanel })
 }
 .msg-body.typing .dot:nth-child(2) { animation-delay: .15s; }
 .msg-body.typing .dot:nth-child(3) { animation-delay: .3s; }
+.typing-status {
+    margin-left: 6px; font-size: 11.5px; color: var(--text-dim);
+    line-height: 1.5;
+}
 @keyframes typing-bounce {
     0%, 60%, 100% { transform: translateY(0); opacity: .4; }
     30% { transform: translateY(-4px); opacity: 1; }
 }
+
+/* ---- Agent tool trace (collapsible details) ---- */
+.agent-trace {
+    align-self: stretch;
+    margin-top: 2px;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    background: var(--bg-input);
+    font-size: 11.5px;
+}
+.agent-trace > summary {
+    list-style: none;
+    display: flex; align-items: center; gap: 6px;
+    padding: 6px 10px;
+    cursor: pointer;
+    user-select: none;
+}
+.agent-trace > summary::-webkit-details-marker { display: none; }
+.agent-trace > summary::before {
+    content: "▸"; font-size: 9px; color: var(--text-dim);
+    transition: transform .12s ease;
+}
+.agent-trace[open] > summary::before { transform: rotate(90deg); }
+.trace-title { font-weight: 600; color: var(--text-dim); }
+.trace-meta { margin-left: auto; font-size: 10.5px; color: var(--text-dim); opacity: .8; }
+
+.agent-steps {
+    list-style: none; margin: 0; padding: 4px 10px 8px;
+    display: flex; flex-direction: column; gap: 5px;
+}
+.agent-steps.live { padding: 0 2px 2px; }
+.agent-steps li {
+    display: flex; align-items: baseline; gap: 6px; flex-wrap: wrap;
+    color: var(--text-dim); line-height: 1.55;
+}
+.step-dot {
+    flex: none; width: 6px; height: 6px; border-radius: 50%;
+    background: var(--text-dim); opacity: .7; transform: translateY(-1px);
+}
+.agent-steps li.ok .step-dot { background: var(--green); opacity: 1; }
+.agent-steps li.error .step-dot { background: var(--red); opacity: 1; }
+.step-label { font-weight: 600; color: var(--text); white-space: nowrap; }
+.agent-steps li.error .step-label { color: #f87171; }
+.step-time {
+    font-size: 10px; color: var(--text-dim); opacity: .75;
+    font-variant-numeric: tabular-nums;
+}
+.step-summary { color: var(--text-dim); word-break: break-word; min-width: 0; }
+.agent-steps li.error .step-summary { color: #fca5a5; }
 
 /* ---- Notice cards (errors / hints — not Luigi's words) ---- */
 .luigi-msg.notice {

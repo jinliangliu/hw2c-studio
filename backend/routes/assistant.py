@@ -18,21 +18,26 @@ when the user confirms the card and the frontend calls ``POST /api/import/url``.
 """
 
 import asyncio
+import copy
+import json
 
 from fastapi import APIRouter
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
-from typing import Any, Dict, Optional, List
+from typing import Any, Callable, Dict, Optional, List
 
 from services.assistant_service import handle_message
 from services.llm_service import LLMConfig
 from services import llm_config_store, remote_import
 from services.remote_import import RemoteImportError
 from services.luigi_agent import (
+    _TASK_MAX_ROUNDS,
     _format_size,
     _import_proposal,
     apply_config_proposal,
     apply_config_proposal_ex,
     collect_layers,
+    new_task,
     proposal_from_tool,
     run_llm_turn,
     strip_code_fence,
@@ -74,6 +79,10 @@ class ChatRequest(BaseModel):
     # LLM configuration (optional, enables LLM mode)
     llm_config: Optional[Dict[str, Any]] = None
     conversation_history: Optional[List[Dict[str, str]]] = None
+    # Resumable task state: the client sends back the previous response's
+    # `task` with continue_task=True to let the agent continue from a hard stop.
+    task: Optional[Dict[str, Any]] = None
+    continue_task: bool = False
 
 
 class ChatResponse(BaseModel):
@@ -81,6 +90,7 @@ class ChatResponse(BaseModel):
     proposal: Optional[Dict[str, Any]] = None
     out_of_scope: Optional[str] = None
     mode: str = "rule"  # "rule" or "llm"
+    task: Optional[Dict[str, Any]] = None
 
 
 async def _handle_url_message(url: str) -> ChatResponse:
@@ -124,8 +134,11 @@ async def _handle_url_message(url: str) -> ChatResponse:
     )
 
 
-@router.post("/chat", response_model=ChatResponse)
-async def chat(req: ChatRequest) -> ChatResponse:
+async def _run_chat(
+    req: ChatRequest,
+    emit: Optional[Callable[[Dict[str, Any]], Any]] = None,
+) -> ChatResponse:
+    """Build a chat response (shared by /chat and /chat/stream)."""
     workspace = req.workspace.model_dump() if req.workspace else {}
 
     # External access: a link in the message is probed first; if it is a project
@@ -161,17 +174,64 @@ async def chat(req: ChatRequest) -> ChatResponse:
     # Try LLM mode if configured
     if config is not None and config.is_configured():
         try:
+            continuation = False
+            if req.continue_task and isinstance(req.task, dict) and req.task.get("id"):
+                task = copy.deepcopy(req.task)
+                max_rounds = int(task.get("max_rounds") or _TASK_MAX_ROUNDS)
+                max_rounds = max(1, min(max_rounds, _TASK_MAX_ROUNDS))
+                task["max_rounds"] = max_rounds
+                task["round"] = int(task.get("round") or 1)
+                task["steps"] = list(task.get("steps") or [])[-24:]
+                if task["round"] >= max_rounds:
+                    task["status"] = "blocked"
+                    return ChatResponse(
+                        reply=(
+                            f"这个任务的自动续跑已达上限（{task['round']}/{max_rounds} 轮）。"
+                            "可以展开执行过程查看进度，或让我继续处理剩余问题。"
+                        ),
+                        proposal=None,
+                        out_of_scope=None,
+                        mode="llm",
+                        task=task,
+                    )
+                task["round"] += 1
+                continuation = True
+                llm_message = str(task.get("goal") or req.message)
+            else:
+                task = new_task(req.message)
+                llm_message = req.message
+
+            task["status"] = "running"
+            task["next_hint"] = ""
+            task.setdefault("steps", [])
             reply, proposal = await run_llm_turn(
-                user_message=req.message,
+                user_message=llm_message,
                 workspace=workspace,
                 conversation_history=req.conversation_history,
                 config=config,
+                task=task,
+                emit=emit,
+                continuation=continuation,
             )
+            need_more = bool(task.pop("_need_more", False))
+            if need_more:
+                can_continue = int(task.get("round") or 1) < int(task.get("max_rounds") or _TASK_MAX_ROUNDS)
+                task["status"] = "continue" if can_continue else "blocked"
+                if not can_continue and task.get("next_hint"):
+                    reply = (
+                        f"{reply}\n\n自动续跑已达上限（{task.get('round')}/{task.get('max_rounds')} 轮），"
+                        f"任务仍未完成。剩余问题：{str(task['next_hint'])[:400]}"
+                    ).strip()
+            elif proposal is not None:
+                task["status"] = "awaiting_confirmation"
+            else:
+                task["status"] = "done"
             return ChatResponse(
                 reply=reply,
                 proposal=proposal,
                 out_of_scope=None,
                 mode="llm",
+                task=task,
             )
         except Exception as e:
             # Fall back to rule mode on LLM error
@@ -180,6 +240,61 @@ async def chat(req: ChatRequest) -> ChatResponse:
     # Rule-driven mode (default)
     result = handle_message(req.message, workspace)
     return ChatResponse(**result, mode="rule")
+
+
+@router.post("/chat", response_model=ChatResponse)
+async def chat(req: ChatRequest) -> ChatResponse:
+    return await _run_chat(req)
+
+
+def _sse(event: str, payload: Any) -> str:
+    return f"event: {event}\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n"
+
+
+@router.post("/chat/stream")
+async def chat_stream(req: ChatRequest) -> StreamingResponse:
+    """Same contract as /chat, streamed as Server-Sent Events.
+
+    Emits ``progress`` events (agent status line + completed tool steps), then
+    one ``final`` event carrying the ChatResponse body, or ``error`` on a
+    transport failure.  Non-streaming clients keep using /chat.
+    """
+    queue: asyncio.Queue = asyncio.Queue()
+
+    async def emit(event: Dict[str, Any]) -> None:
+        await queue.put(("progress", event))
+
+    async def runner() -> None:
+        try:
+            result = await _run_chat(req, emit=emit)
+            await queue.put(("final", result.model_dump()))
+        except Exception as exc:  # noqa: BLE001 - surface as SSE error event
+            await queue.put(("error", {"message": f"{type(exc).__name__}: {exc}"[:300]}))
+        finally:
+            await queue.put(None)
+
+    worker = asyncio.create_task(runner())
+
+    async def event_stream():
+        try:
+            while True:
+                item = await queue.get()
+                if item is None:
+                    break
+                name, payload = item
+                yield _sse(name, payload)
+        finally:
+            if not worker.done():
+                worker.cancel()
+
+    return StreamingResponse(
+        event_stream(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache, no-transform",
+            "X-Accel-Buffering": "no",
+        },
+    )
 
 
 # ---------------------------------------------------------------------------

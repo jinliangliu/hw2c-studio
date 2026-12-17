@@ -25,9 +25,11 @@ so a confirmation card can never be silently dropped.
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import time
-from typing import Any, Dict, List, Optional, Tuple
+import uuid
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import yaml
 
@@ -44,6 +46,11 @@ _VALIDATION_BUDGET = 3    # explicit run_validation calls per turn
 _BUILD_BUDGET = 1         # run_build calls per turn (slow: generate + compile)
 _REPAIR_BUDGET = 2        # forced apply_workspace_config repairs per turn
 _BUILD_TIMEOUT_S = 150
+# A task is resumable across HTTP rounds: each round gets a fresh set of the
+# per-turn budgets above; the frontend auto-continues while status == "continue"
+# until the task finishes, awaits confirmation, or hits max_rounds.
+_TASK_MAX_ROUNDS = 3
+_TASK_MAX_STEPS_KEPT = 24
 
 _FORCED_APPLY = {"type": "function", "function": {"name": "apply_workspace_config"}}
 _SERVER_TOOLS = ("run_validation", "run_build")
@@ -65,6 +72,123 @@ _LLM_TOOL_PROPOSALS: Dict[str, Tuple[str, str]] = {
     "compile_project": ("compile_project", "编译项目"),
     "flash_firmware": ("flash_firmware", "烧录固件到目标板"),
 }
+
+# Human-readable labels for the progress timeline shown in the chat panel.
+_TOOL_LABELS: Dict[str, str] = {
+    "run_validation": "引擎校验",
+    "run_build": "生成与编译检查",
+    "apply_workspace_config": "提交配置改动",
+    "generate_firmware": "生成固件",
+    "download_yaml": "下载 YAML",
+    "compile_project": "编译项目",
+    "flash_firmware": "烧录固件",
+    "import_from_url": "导入外部工程",
+}
+
+
+# ---------------------------------------------------------------------------
+# Task state + progress events (resumable agent loop)
+# ---------------------------------------------------------------------------
+
+def new_task(goal: str) -> Dict[str, Any]:
+    """Fresh task record returned to the frontend alongside the reply."""
+    return {
+        "id": uuid.uuid4().hex[:12],
+        "goal": str(goal or "")[:600],
+        "round": 1,
+        "max_rounds": _TASK_MAX_ROUNDS,
+        "status": "running",  # running | continue | awaiting_confirmation | done | blocked
+        "steps": [],
+        "next_hint": "",
+    }
+
+
+def _continuation_prompt(task: Dict[str, Any]) -> str:
+    """User-role message used to resume a task in a new HTTP round."""
+    steps = task.get("steps") or []
+    lines = []
+    for i, s in enumerate(steps[-12:]):
+        mark = "✓" if s.get("status") == "ok" else "✗"
+        summary = str(s.get("summary") or "")[:180]
+        lines.append(f"{i + 1}. {mark} {s.get('label') or s.get('tool')}: {summary}")
+    hint = str(task.get("next_hint") or "继续完成原始任务。")[:600]
+    return (
+        "【任务续跑】上一轮执行预算已用完，请从中断处继续，不要重复已成功的步骤，"
+        "也不要向用户提问或让用户重新提供信息。\n"
+        f"原始目标：{task.get('goal') or ''}\n"
+        "已完成步骤：\n" + ("\n".join(lines) if lines else "（尚无）") + "\n"
+        f"当前阻塞/下一步：{hint}\n"
+        "请直接调用所需工具推进任务；如果任务确实已经完成，请用原始目标的语言给出简短总结。"
+    )
+
+
+async def _emit(emit: Optional[Callable[[Dict[str, Any]], Any]], event: Dict[str, Any]) -> None:
+    """Send a progress event; progress plumbing must never break the turn."""
+    if emit is None:
+        return
+    try:
+        result = emit(event)
+        if inspect.isawaitable(result):
+            await result
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _append_step(
+    task: Optional[Dict[str, Any]], *, tool: str, status: str, summary: str = "",
+    duration_ms: Optional[int] = None,
+) -> Dict[str, Any]:
+    step: Dict[str, Any] = {
+        "tool": tool,
+        "label": _TOOL_LABELS.get(tool, tool),
+        "status": status,
+        "summary": str(summary or "")[:300],
+    }
+    if duration_ms is not None:
+        step["duration_ms"] = int(duration_ms)
+    if task is not None:
+        steps = task.setdefault("steps", [])
+        steps.append(step)
+        if len(steps) > _TASK_MAX_STEPS_KEPT:
+            task["steps"] = steps[-_TASK_MAX_STEPS_KEPT:]
+    return step
+
+
+async def _record_step(
+    task: Optional[Dict[str, Any]],
+    emit: Optional[Callable[[Dict[str, Any]], Any]],
+    *,
+    tool: str,
+    status: str,
+    summary: str = "",
+    duration_ms: Optional[int] = None,
+) -> None:
+    step = _append_step(
+        task, tool=tool, status=status, summary=summary, duration_ms=duration_ms,
+    )
+    await _emit(emit, {"type": "step", "step": dict(step)})
+
+
+def _validation_summary(res: Dict[str, Any]) -> str:
+    issues = res.get("issues") or []
+    if res.get("ok"):
+        return f"通过（检查 {len(res.get('checked_layers') or [])} 层）"
+    errors = [i for i in issues if i.get("severity") in ("ERROR", "CRITICAL")]
+    first = (errors or issues or [None])[0]
+    if not first:
+        return "未通过"
+    msg = str(first.get("message") or first.get("code") or "")[:150]
+    total = len(errors) or len(issues)
+    return f"未通过：{total} 个问题 · {msg}"
+
+
+def _build_summary(res: Dict[str, Any]) -> str:
+    if res.get("ok"):
+        return f"成功（compile_check={res.get('compile_check') or 'skipped'}）"
+    issues = res.get("issues") or []
+    first = str((issues[0] or {}).get("message") or "")[:150] if issues else ""
+    base = f"失败（status={res.get('status')}, compile_check={res.get('compile_check')}）"
+    return f"{base} · {first}" if first else base
 
 
 # ---------------------------------------------------------------------------
@@ -453,14 +577,35 @@ async def run_llm_turn(
     workspace: Dict[str, Any],
     conversation_history: Optional[List[Dict[str, str]]],
     config: LLMConfig,
+    *,
+    task: Optional[Dict[str, Any]] = None,
+    emit: Optional[Callable[[Dict[str, Any]], Any]] = None,
+    continuation: bool = False,
 ) -> Tuple[str, Optional[Dict[str, Any]]]:
-    """Run one user turn with tool calling + engine self-check.
+    """Run one agent round with tool calling + engine self-check.
+
+    ``task`` is mutated in place: completed tool steps are appended to
+    ``task["steps"]`` and ``task["_need_more"]`` is set when the round ended
+    because a budget ran out while work remained (the route turns that into
+    status ``continue``/``blocked``).  ``emit`` receives progress dicts
+    (``{"type": "status"|"step", ...}``) for streaming to the UI.
 
     Returns (reply, proposal) where proposal is a frontend confirmation card
     dict or None.
     """
+    if task is None:
+        task = new_task(user_message)
+    task.setdefault("steps", [])
+    task.pop("_need_more", None)
+    task["next_hint"] = ""
+
+    def _need_more(hint: str) -> None:
+        task["_need_more"] = True
+        task["next_hint"] = str(hint or "")[:800]
+
+    llm_message = _continuation_prompt(task) if continuation else user_message
     messages = build_messages(
-        user_message=user_message,
+        user_message=llm_message,
         workspace_snapshot=workspace,
         conversation_history=conversation_history,
     )
@@ -470,11 +615,16 @@ async def run_llm_turn(
         "build_left": _BUILD_BUDGET,
         "repair_left": _REPAIR_BUDGET,
         "baseline_issues": None,
+        "last_error": "",
     }
     forced_choice: Optional[Any] = None
     nudged = False
 
-    for _step in range(_MAX_STEPS):
+    for step_idx in range(_MAX_STEPS):
+        await _emit(emit, {
+            "type": "status",
+            "text": f"正在思考（第 {step_idx + 1} 步）…",
+        })
         result = await call_llm(
             messages,
             config,
@@ -500,6 +650,7 @@ async def run_llm_turn(
                             "ok": False, "error": p["err"] or "invalid arguments",
                         })
                         continue
+                    t0 = time.monotonic()
                     if p["fn"] == "run_validation":
                         if state["validation_left"] <= 0:
                             outputs[p["id"]] = _json_tool_result({
@@ -507,10 +658,22 @@ async def run_llm_turn(
                                 "error": "run_validation budget exhausted for this turn; "
                                          "proceed with apply_workspace_config or answer the user",
                             })
+                            state["last_error"] = "run_validation 本轮次数已用完，需要继续校验"
                             continue
                         state["validation_left"] -= 1
+                        await _emit(emit, {"type": "status", "text": "正在校验六层 YAML（引擎约束）…"})
                         res = await asyncio.to_thread(
                             run_validation_tool, base_layers, p["args"],
+                        )
+                        summary = _validation_summary(res)
+                        if not res.get("ok"):
+                            state["last_error"] = summary
+                        await _record_step(
+                            task, emit,
+                            tool="run_validation",
+                            status="ok" if res.get("ok") else "error",
+                            summary=summary,
+                            duration_ms=int((time.monotonic() - t0) * 1000),
                         )
                         outputs[p["id"]] = _json_tool_result(res)
                     else:  # run_build
@@ -520,9 +683,24 @@ async def run_llm_turn(
                                 "error": "run_build budget exhausted for this turn; "
                                          "use run_validation or apply_workspace_config instead",
                             })
+                            state["last_error"] = "run_build 本轮次数已用完，需要继续构建验证"
                             continue
                         state["build_left"] -= 1
+                        await _emit(emit, {
+                            "type": "status",
+                            "text": "正在生成固件并做 ARM 编译检查（约需数十秒）…",
+                        })
                         res = await run_build_tool(base_layers, p["args"])
+                        summary = _build_summary(res)
+                        if not res.get("ok"):
+                            state["last_error"] = summary
+                        await _record_step(
+                            task, emit,
+                            tool="run_build",
+                            status="ok" if res.get("ok") else "error",
+                            summary=summary,
+                            duration_ms=int((time.monotonic() - t0) * 1000),
+                        )
                         outputs[p["id"]] = _json_tool_result(res)
                 print(
                     f"[luigi] server tools executed: {[p['fn'] for p in parsed]}",
@@ -540,6 +718,8 @@ async def run_llm_turn(
             )
 
             if proposal is not None and proposal["action"] == "apply_config":
+                t0 = time.monotonic()
+                await _emit(emit, {"type": "status", "text": "正在做引擎预检…"})
                 blocking, notes = _preflight_apply_config(
                     proposal["params"]["layers"], base_layers, state,
                 )
@@ -550,8 +730,19 @@ async def run_llm_turn(
                         f"({len(blocking)} issue(s)): {reason[:300]}",
                         flush=True,
                     )
+                    await _record_step(
+                        task, emit,
+                        tool="apply_workspace_config",
+                        status="error",
+                        summary=f"引擎预检未通过：{reason.splitlines()[0][:180] if reason else f'{len(blocking)} 个问题'}",
+                        duration_ms=int((time.monotonic() - t0) * 1000),
+                    )
                     if state["repair_left"] > 0:
                         state["repair_left"] -= 1
+                        await _emit(emit, {
+                            "type": "status",
+                            "text": f"引擎预检未通过，正在修正配置（剩余 {state['repair_left']} 次修复）…",
+                        })
                         outputs = _skipped_outputs(parsed, entry["id"], (
                             "ERROR: the hw2c engine rejected the proposed YAML. Fix these issues, "
                             "run_validation again if needed, then call apply_workspace_config with "
@@ -560,10 +751,18 @@ async def run_llm_turn(
                         messages = messages + _tool_batch_messages(calls, outputs, content)
                         forced_choice = _FORCED_APPLY
                         continue
+                    _need_more(f"配置仍被引擎校验拒绝，需要继续修复：\n{reason}")
                     return (
                         "我按引擎校验结果修正了配置，但仍存在这些错误，未生成确认卡：\n" + reason,
                         None,
                     )
+                await _record_step(
+                    task, emit,
+                    tool="apply_workspace_config",
+                    status="ok",
+                    summary="引擎预检通过，已生成确认卡等待用户确认",
+                    duration_ms=int((time.monotonic() - t0) * 1000),
+                )
                 if notes:
                     existing = proposal["params"].get("notes") or ""
                     proposal["params"]["notes"] = "；".join(
@@ -588,6 +787,16 @@ async def run_llm_turn(
 
             if fn == "apply_workspace_config" and state["repair_left"] > 0:
                 state["repair_left"] -= 1
+                await _record_step(
+                    task, emit,
+                    tool="apply_workspace_config",
+                    status="error",
+                    summary=f"工具调用无效：{reason[:180]}",
+                )
+                await _emit(emit, {
+                    "type": "status",
+                    "text": f"提交内容无效，正在重新生成配置（剩余 {state['repair_left']} 次修复）…",
+                })
                 outputs = _skipped_outputs(parsed, entry["id"], (
                     f"ERROR: {reason}. Call apply_workspace_config again with a concise, valid "
                     "call: summary plus complete, markdown-fence-free YAML strings for ONLY the "
@@ -597,6 +806,8 @@ async def run_llm_turn(
                 messages = messages + _tool_batch_messages(calls, outputs, content)
                 forced_choice = _FORCED_APPLY
                 continue
+            if fn == "apply_workspace_config":
+                _need_more(f"apply_workspace_config 提交多次失败：{reason}")
             return content or "这个请求没能转成可执行动作，请补充说明。", None
 
         # --- Plain text response ---
@@ -623,4 +834,6 @@ async def run_llm_turn(
             continue
         return text, None
 
+    # Step budget exhausted before the model produced a final answer.
+    _need_more(state["last_error"] or "本轮 6 步思考预算已用完，任务尚未完成，请从中断处继续。")
     return "这个请求没能转成可执行动作，请补充说明。", None
