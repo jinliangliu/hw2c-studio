@@ -42,23 +42,41 @@ export interface PinSuggestion {
 /**
  * Detect AF conflicts: two different pins assigned to the same peripheral signal.
  */
+export function isPureGpioFunction(fn: string): boolean {
+    const f = normalizeFunction(fn)
+    return f === '' || f.startsWith('GPIO_')
+}
+
+function normalizeFunction(fn: string): string {
+    return (fn || '').trim().toUpperCase()
+}
+
+/**
+ * Detect AF conflicts: two different pins assigned to the same peripheral signal.
+ *
+ * Pure GPIO functions (GPIO_Input / GPIO_Output / GPIO_Analog / GPIO_EXTI …)
+ * are per-pin direction settings, not shared peripheral signals — any number
+ * of pins may legitimately use them. Only AF signals are exclusive (matching
+ * hw2c's pin_conflict_validator, which excludes its `_GPIO_FUNCTIONS`).
+ */
 export function checkAfConflicts(assignments: PinAssignment[]): ConstraintIssue[] {
     const issues: ConstraintIssue[] = []
-    const used = new Map<string, PinAssignment[]>()  // function → assignments
+    const used = new Map<string, PinAssignment[]>()  // normalized function → assignments
 
     for (const a of assignments) {
         if (!a.function) continue
-        const key = a.function
+        if (isPureGpioFunction(a.function)) continue
+        const key = normalizeFunction(a.function)
         if (!used.has(key)) used.set(key, [])
         used.get(key)!.push(a)
     }
 
-    for (const [fn, pins] of used) {
+    for (const [, pins] of used) {
         if (pins.length > 1) {
             issues.push({
                 severity: 'error',
                 pins: pins.map(p => p.pinId),
-                message: `${fn} assigned to ${pins.length} pins: ${pins.map(p => p.pinId).join(', ')}`,
+                message: `${pins[0].function} assigned to ${pins.length} pins: ${pins.map(p => p.pinId).join(', ')}`,
                 suggestion: `Each peripheral signal can only be assigned to one pin. Remove duplicates.`,
             })
         }
@@ -78,7 +96,7 @@ export function checkAfConflicts(assignments: PinAssignment[]): ConstraintIssue[
 export function getOccupiedPins(assignments: PinAssignment[]): Set<string> {
     const occupied = new Set<string>()
     for (const a of assignments) {
-        if (a.function && a.function !== 'GPIO_INPUT' && a.function !== 'GPIO_OUTPUT') {
+        if (a.function && !isPureGpioFunction(a.function)) {
             occupied.add(a.pinId)
         }
     }
@@ -87,11 +105,14 @@ export function getOccupiedPins(assignments: PinAssignment[]): Set<string> {
 
 /**
  * Check if a reserved pin is being reassigned.
+ *
+ * Only exclusive system functions are flagged: a reserved pin used as plain
+ * GPIO (e.g. PC13 as GPIO_Output, which is normal on STM32G0) is allowed.
  */
 export function checkReservedPins(assignments: PinAssignment[]): ConstraintIssue[] {
     const issues: ConstraintIssue[] = []
     for (const a of assignments) {
-        if (!a.function || a.function === 'GPIO_INPUT' || a.function === 'GPIO_OUTPUT') continue
+        if (!a.function || isPureGpioFunction(a.function)) continue
         if (RESERVED_PINS.has(a.pinId)) {
             issues.push({
                 severity: 'error',

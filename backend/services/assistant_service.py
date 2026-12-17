@@ -254,8 +254,8 @@ def _answer_conflicts(snap: Dict[str, Any]) -> str:
     errors = [i for i in issues if i.get("severity") == "error"]
     warns = [i for i in issues if i.get("severity") == "warning"]
     if not issues:
-        return "没有检测到引脚冲突或告警。Chip 页的校验徽标会实时反映约束状态。"
-    lines = [f"校验结果：{len(errors)} 个冲突，{len(warns)} 个告警。"]
+        return "引脚编辑器未检测到冲突（前端启发式提示；引擎级校验以 run_validation 为准）。"
+    lines = [f"引脚编辑器提示：{len(errors)} 个冲突，{len(warns)} 个告警（前端启发式，非引擎校验）。"]
     for i in (errors + warns)[:6]:
         pins = ", ".join(i.get("pins", []))
         lines.append(f"  - [{i.get('severity', '?')}] {i.get('message', '?')}" + (f"（{pins}）" if pins else ""))

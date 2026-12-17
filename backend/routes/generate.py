@@ -1,4 +1,5 @@
 """Generate route — accepts YAML, runs hw2c gen, returns project zip stream."""
+import os
 import shutil
 import tempfile
 import subprocess
@@ -103,16 +104,38 @@ async def generate_firmware(req: GenerateRequest) -> StreamingResponse:
         if pubsub_path:
             cmd.extend(["--pubsub", str(pubsub_path)])
 
+        # An inherited PYTHONPATH / PYTHONHOME (IDE launchers, task runners,
+        # embedded Python shims) can shadow the interpreter's stdlib and make
+        # the generator child exit silently with a non-zero code. Run it with
+        # a clean Python environment.
+        child_env = {
+            k: v for k, v in os.environ.items()
+            if k.upper() not in (
+                "PYTHONPATH", "PYTHONHOME", "PYTHONSTARTUP",
+                "PYTHONUSERBASE", "PYTHONEXECUTABLE", "PYTHONNOUSERSITE",
+            )
+        }
+
         result = subprocess.run(
             cmd,
             cwd=str(_HW2C_ROOT),
+            env=child_env,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=120,
         )
 
         if result.returncode != 0:
-            detail = result.stderr[-800:] or result.stdout[-800:] or "Unknown error"
+            import logging
+            stderr_tail = (result.stderr or "").strip()[-800:]
+            stdout_tail = (result.stdout or "").strip()[-800:]
+            logging.getLogger("hw2c.generate").error(
+                "hw2c gen failed rc=%s cmd=%s\nstderr=%s\nstdout=%s",
+                result.returncode, cmd, stderr_tail, stdout_tail,
+            )
+            detail = stderr_tail or stdout_tail or f"rc={result.returncode}, no output"
             raise HTTPException(500, f"hw2c gen failed:\n{detail}")
 
         # 3. Zip output directory in memory

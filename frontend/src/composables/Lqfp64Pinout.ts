@@ -92,7 +92,7 @@ const V_PREFIX = /^V/
 const SYSTEM_PIN_IDS = new Set([
     'PA13', 'PA14',             // SWDIO, SWCLK
     'PF0',  'PF1',              // HSE OSC_IN, OSC_OUT
-    'PC13', 'PC14', 'PC15',     // LSE OSC32
+    'PC14', 'PC15',             // LSE OSC32_IN, OSC32_OUT
     'NRST', 'BOOT0',
 ])
 

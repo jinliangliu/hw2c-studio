@@ -247,6 +247,9 @@ def build_default_bind_yaml(
                 "pin": pin.get("id", ""),
                 "component": "btn",
                 "event": event,
+                # Required by BindInterrupt schema; "" keeps it unassigned
+                # (BindGraph shows it as a ghost node until a task is picked).
+                "task": "",
             })
 
     for peri in hw_doc.get("peripherals", []) or []:

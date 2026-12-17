@@ -540,7 +540,12 @@ def _format_workspace_context(snapshot: dict[str, Any]) -> str:
 
     issues = snapshot.get("validation_issues") or []
     if issues:
-        lines = [f"Validation issues ({len(issues)}):"]
+        # These come from the frontend pin editor (heuristic UI hints), not the
+        # hw2c engine. They must never be reported as generation blockers.
+        lines = [
+            f"Pin-editor hints ({len(issues)}) — frontend heuristic only, NOT engine "
+            "validation and NOT generation blockers; authoritative checks are run_validation:"
+        ]
         for issue in issues:
             sev = issue.get("severity", "info")
             msg = issue.get("message", "")
