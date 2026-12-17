@@ -191,6 +191,17 @@ const inputText = ref('')
 const messages = ref<ChatMessage[]>([])
 let msgSeq = 0
 
+/** Monotonic message id; self-heals if the counter was ever corrupted (NaN). */
+function nextMsgId(): number {
+    if (!Number.isFinite(msgSeq) || msgSeq < 0) {
+        msgSeq = messages.value.reduce((max, m) => {
+            const n = Number(m?.id)
+            return Number.isFinite(n) && n > max ? Math.floor(n) : max
+        }, 0)
+    }
+    return ++msgSeq
+}
+
 // ---- Agent progress (live, while a turn is running) ----
 const liveSteps = ref<AgentStep[]>([])
 const liveStatus = ref('')
@@ -207,7 +218,8 @@ let copyTimer: number | undefined
 
 const selectedCount = computed(() => selectedIds.value.length)
 const allSelected = computed(
-    () => messages.value.length > 0 && selectedIds.value.length === messages.value.length,
+    () => messages.value.length > 0
+        && messages.value.every(m => selectedIds.value.includes(m.id)),
 )
 
 // ---- Background tasks (background agent runs — pill above composer) ----
@@ -562,14 +574,35 @@ function loadPersisted() {
         if (typeof data.expanded === 'boolean') expanded.value = data.expanded
         if (typeof data.open === 'boolean') open.value = data.open
         if (Array.isArray(data.messages)) {
+            const rawMsgs = data.messages as ChatMessage[]
+            // Repair ids: legacy/corrupt entries may have a missing, non-numeric
+            // or duplicated id. A single invalid id used to poison ``msgSeq``
+            // with NaN, making every later message share id NaN so selecting one
+            // matched all of them in multi-select.
+            let maxId = rawMsgs.reduce((max, m) => {
+                const n = Number(m?.id)
+                return Number.isFinite(n) && n > max ? Math.floor(n) : max
+            }, 0)
+            const seen = new Set<number>()
             // Restore messages but reset any pending cards to a safe state.
-            messages.value = data.messages.slice(-50).map((m: ChatMessage) => ({
-                ...m,
-                cardState: m.cardState === 'pending' ? 'cancelled' : m.cardState,
-                cardNote: m.cardState === 'pending' ? '页面刷新，此确认已失效' : m.cardNote,
-            }))
+            messages.value = rawMsgs.slice(-50).map((m: ChatMessage) => {
+                const n = Number(m?.id)
+                let id: number
+                if (Number.isFinite(n) && n > 0 && !seen.has(Math.floor(n))) {
+                    id = Math.floor(n)
+                } else {
+                    id = ++maxId
+                }
+                seen.add(id)
+                return {
+                    ...m,
+                    id,
+                    cardState: m.cardState === 'pending' ? 'cancelled' : m.cardState,
+                    cardNote: m.cardState === 'pending' ? '页面刷新，此确认已失效' : m.cardNote,
+                }
+            })
             // Restore msgSeq past the highest restored id so new messages don't collide.
-            msgSeq = messages.value.reduce((max, m) => Math.max(max, m.id), 0)
+            msgSeq = messages.value.reduce((max, m) => Math.max(max, m.id), maxId)
         }
     } catch { /* private mode / corrupt data — start fresh */ }
 }
@@ -605,7 +638,7 @@ function addNotice(text: string, level: 'err' | 'ok' | 'info' = 'info') {
         return
     }
     messages.value.push({
-        id: ++msgSeq, role: 'notice', text, noticeLevel: level, at: nowIso(),
+        id: nextMsgId(), role: 'notice', text, noticeLevel: level, at: nowIso(),
     })
     // Notice cards are transient system feedback — follow only when the user is
     // already at the bottom; otherwise leave the marker alone.
@@ -847,7 +880,7 @@ async function send() {
     // the bottom. If they had scrolled up to read history, keep them there and
     // raise the unseen marker instead of dragging them down (source-project rule).
     const wasAtBottom = isAtBottom()
-    messages.value.push({ id: ++msgSeq, role: 'user', text, at: nowIso() })
+    messages.value.push({ id: nextMsgId(), role: 'user', text, at: nowIso() })
     if (wasAtBottom) nextTick(() => scrollToEnd(false))
     else unseen.value = true
     busy.value = true
@@ -940,7 +973,7 @@ async function send() {
         }
 
         const msg: ChatMessage = {
-            id: ++msgSeq,
+            id: nextMsgId(),
             role: 'assistant',
             text: data.reply || '（没有回答）',
             at: nowIso(),
