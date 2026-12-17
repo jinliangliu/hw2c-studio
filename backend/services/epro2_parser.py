@@ -409,6 +409,11 @@ def _build_schematic_page(
         wid = str(p.get("parentId") or "")
         if wid:
             wire_net.setdefault(wid, value)
+        # Hidden net labels (valueVisible=false) are auto-generated names on
+        # power wires (GND / +5V / VCC ...). They still name the net, but
+        # drawing them would duplicate the power symbol's own visible label.
+        if p.get("valueVisible") is False:
+            continue
         x, y = p.get("x"), p.get("y")
         if x is not None and y is not None:
             labels.append({

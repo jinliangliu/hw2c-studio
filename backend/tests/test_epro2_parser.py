@@ -115,6 +115,14 @@ def _build_epro2(pages: int = 1) -> bytes:
             _rec("ATTR", 111, "nl1", {"parentId": "w1", "key": "NET", "value": "LED0",
                                       "valueVisible": True, "x": 180, "y": -102, "rotation": 0,
                                       "fontSize": 9.7}),
+            # Wire: MCU PB12 (130, -90) → LED cathode (300, -90), hidden net
+            # label (valueVisible=false) names the net but is not drawn.
+            _rec("WIRE", 112, "w2", {"groupId": "", "locked": False, "zIndex": 4}),
+            _rec("LINE", 113, "l2", {"lineGroup": "w2", "startX": 130, "startY": -90,
+                                     "endX": 300, "endY": -90}),
+            _rec("ATTR", 114, "nl2", {"parentId": "w2", "key": "NET", "value": "HIDDEN_NET",
+                                      "valueVisible": False, "x": 180, "y": -92, "rotation": 0,
+                                      "fontSize": 9.7}),
         ]
 
     epru = "\n".join(lines)
@@ -140,21 +148,24 @@ def test_parse_epro2_rebuilds_enet_and_scene() -> None:
     pa8 = u1["pinInfoMap"]["36"]
     assert pa8["name"] == "PA8"
     assert pa8["net"] == "LED0"
-    # unconnected pin keeps an empty net
-    assert u1["pinInfoMap"]["32"]["net"] == ""
 
     led = enet["components"]["c_led"]
     assert led["pinInfoMap"]["1"]["net"] == "LED0"
-    assert led["pinInfoMap"]["2"]["net"] == ""
+    # Hidden net labels still name the net (PB12 → LED cathode).
+    assert led["pinInfoMap"]["2"]["net"] == "HIDDEN_NET"
+    assert u1["pinInfoMap"]["32"]["net"] == "HIDDEN_NET"
 
     scene = res["schematic"]
     assert scene["title"] == "Demo Project"
     assert scene["stats"]["components"] == 2
-    assert scene["stats"]["wires"] == 1
+    assert scene["stats"]["wires"] == 2
     refs = {c["ref"] for c in scene["components"] if c["ref"]}
     assert refs == {"U1", "LED1"}
-    assert [w["net"] for w in scene["wires"]] == ["LED0"]
-    assert any(lbl["text"] == "LED0" for lbl in scene["labels"])
+    assert [w["net"] for w in scene["wires"]] == ["LED0", "HIDDEN_NET"]
+    label_texts = [lbl["text"] for lbl in scene["labels"]]
+    assert "LED0" in label_texts
+    # Hidden labels must not be rendered (would duplicate power symbol names).
+    assert "HIDDEN_NET" not in label_texts
     # transformed pin line: MCU PA8 pin at (130, -100) extends to (140, -100)
     mcu_scene = next(c for c in scene["components"] if c["ref"] == "U1")
     pin_lines = [p for p in mcu_scene["prims"] if p["t"] == "line"]
@@ -201,7 +212,7 @@ def test_parse_route_accepts_epro2_and_generates_firmware() -> None:
         hw = yaml.safe_load(body["hardware_yaml"])
         assert hw["mcu"]["part"] == "STM32G0B1RET6"
         assert body["schematic"]["stats"]["components"] == 2
-        assert body["schematic"]["stats"]["wires"] == 1
+        assert body["schematic"]["stats"]["wires"] == 2
 
         gen = client.post("/api/generate", json={
             "hardware_yaml": body["hardware_yaml"],
