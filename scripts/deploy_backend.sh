@@ -140,7 +140,7 @@ ensure_venv() {
     elif command -v shasum >/dev/null 2>&1; then
         current="$(shasum -a 256 "$req" | awk '{print $1}')"
     else
-        current="$("$venv_py" -c 'import hashlib,sys; print(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest())' "$req")"
+        current="$("$venv_py" -c 'import hashlib,sys; sys.stdout.write(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest())' "$req")"
     fi
 
     if [ "$REINSTALL" = 1 ] || [ ! -f "$stamp" ] || [ "$(cat "$stamp" 2>/dev/null || true)" != "$current" ]; then
@@ -159,24 +159,38 @@ ensure_venv() {
 check_engine() {
     local venv_py resolved
     venv_py="$(venv_python_path)"
-    resolved="$(cd "$BACKEND_DIR" && "$venv_py" -c 'import paths; print(paths.get_hw2c_root())')"
-    if [ -d "$resolved" ]; then
+    # Ask Python itself whether the engine exists instead of testing a Windows
+    # path in bash: MSYS/Cygwin differs in how it converts "C:\..." paths and
+    # CRLF from Python's stdout can leave a trailing \r in $(). stdout is
+    # written without a newline so no CRLF translation can leak in.
+    if resolved="$(cd "$BACKEND_DIR" && "$venv_py" - <<'PY'
+import sys
+import paths
+
+root = paths.get_hw2c_root()
+sys.stdout.write(str(root).replace("\\", "/"))
+sys.exit(0 if root.is_dir() else 1)
+PY
+)"; then
         log "hw2c 引擎: $resolved"
         return 0
     fi
+    resolved="${resolved%$'\r'}"
 
     if [ "${ALLOW_MISSING_ENGINE:-0}" = "1" ]; then
         warn "未找到 hw2c 引擎（$resolved）；ALLOW_MISSING_ENGINE=1，继续启动（/api/health 会标记 engine.ok=false）"
         return 0
     fi
 
+    local parent
+    parent="$(cd "$ROOT_DIR/.." && pwd)"
     cat >&2 <<EOF
 [deploy] ERROR: 未找到 hw2c 引擎目录: $resolved
 
 HW2C Studio 依附 hw2c 开源项目，无法单独运行。请任选其一：
   1) 将 hw2c 克隆到与 hw2c-studio 同级的目录:
-       git clone https://github.com/jinliangliu/hw2c.git "$(dirname "$ROOT_DIR")/hw2c"
-  2) 在仓库内放置（CI 布局）: $ROOT_DIR/hw2c
+       git clone https://github.com/jinliangliu/hw2c.git "${parent}/hw2c"
+  2) 在仓库内放置（CI 布局）: ${ROOT_DIR}/hw2c
   3) 显式指定: export HW2C_ROOT=/path/to/hw2c
 确认后重新执行本脚本；如只想先起服务可设置 ALLOW_MISSING_ENGINE=1。
 EOF
@@ -206,7 +220,23 @@ port_free() {
 import socket, sys
 host, port = sys.argv[1], int(sys.argv[2])
 family = socket.AF_INET6 if ":" in host else socket.AF_INET
+loopback = "::1" if family == socket.AF_INET6 else "127.0.0.1"
+
+# Anything accepting connections already owns the port (covers listeners on
+# 127.0.0.1 that a bind(0.0.0.0) probe might not reliably detect on Windows).
+probe = socket.socket(family, socket.SOCK_STREAM)
+probe.settimeout(0.5)
+try:
+    if probe.connect_ex((loopback, port)) == 0:
+        sys.exit(1)
+finally:
+    probe.close()
+
 sock = socket.socket(family, socket.SOCK_STREAM)
+if sys.platform != "win32":
+    # On POSIX this lets a restart reuse a TIME_WAIT socket; on Windows
+    # SO_REUSEADDR would allow binding over a live listener, so skip it there.
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
 try:
     if host in ("", "*"):
         host = "0.0.0.0"
@@ -218,12 +248,32 @@ finally:
 PY
 }
 
+# Best-effort description of the process holding $PORT (for error messages).
+port_owner() {
+    local pid owner
+    pid="$(netstat -ano 2>/dev/null | awk -v p=":${PORT}" '$1 ~ /TCP/ && $2 ~ p"$" && $4 == "LISTENING" {print $5; exit}')"
+    pid="${pid%$'\r'}"
+    if [ -n "$pid" ] && command -v tasklist >/dev/null 2>&1; then
+        owner="$(tasklist //FI "PID eq $pid" //FO CSV //NH 2>/dev/null | head -n 1 | awk -F'","' -v pid="$pid" '{gsub(/^"/, "", $1); printf "%s (pid %s)", $1, pid}')"
+        if [ -n "$owner" ]; then
+            printf '%s' "${owner%$'\r'}"
+            return 0
+        fi
+    fi
+    if command -v ss >/dev/null 2>&1; then
+        ss -ltnpH "sport = :${PORT}" 2>/dev/null \
+            | sed -n 's/.*users:((\"\([^"]*\)\",pid=\([0-9]*\).*/\1 (pid \2)/p' \
+            | head -n 1
+    fi
+}
+
 server_ready() {
     local venv_py
     venv_py="$(venv_python_path)"
     "$venv_py" - "http://127.0.0.1:${PORT}/api/health" >/dev/null 2>&1 <<'PY'
 import sys, urllib.request
-with urllib.request.urlopen(sys.argv[1], timeout=1.5) as resp:
+opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+with opener.open(sys.argv[1], timeout=1.5) as resp:
     sys.exit(0 if resp.status == 200 else 1)
 PY
 }
@@ -233,8 +283,9 @@ health_summary() {
     venv_py="$(venv_python_path)"
     "$venv_py" - "http://127.0.0.1:${PORT}/api/health" <<'PY'
 import json, sys, urllib.request
+opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 try:
-    with urllib.request.urlopen(sys.argv[1], timeout=3) as resp:
+    with opener.open(sys.argv[1], timeout=3) as resp:
         data = json.load(resp)
 except Exception as exc:
     print(f"health: 无法访问 ({type(exc).__name__})")
@@ -260,6 +311,12 @@ cmd_start() {
     check_engine
 
     if ! port_free; then
+        local owner
+        owner="$(port_owner 2>/dev/null || true)"
+        owner="${owner%$'\r'}"
+        if [ -n "$owner" ]; then
+            die "端口 ${HOST}:${PORT} 已被占用（${owner}）；请先停止该进程，或用 --port 指定其它端口"
+        fi
         die "端口 ${HOST}:${PORT} 已被占用；先停止占用进程或改用 --port 指定其它端口"
     fi
 
