@@ -1286,7 +1286,8 @@ function showToast(text: string) {
 }
 
 async function copyMessage(msg: ChatMessage) {
-    const ok = await writeClipboard(msg.text)
+    // Include the same details shown under the bubble (trace + card summary).
+    const ok = await writeClipboard(formatMessage(msg, 'plain'))
     if (!ok) {
         showToast('复制失败，请检查剪贴板权限')
         return
@@ -1327,37 +1328,108 @@ function selectedMessages(): ChatMessage[] {
     return messages.value.filter(m => selectedIds.value.includes(m.id))
 }
 
-function formatTranscript(msgs: ChatMessage[], forQuote: boolean): string {
-    return msgs.map(m => {
-        const tag = `[${ROLE_LABEL[m.role]}] `
-        return forQuote
-            ? `> ${tag}${m.text.replace(/\n/g, '\n> ')}`
-            : `${tag}${m.text}`
-    }).join(forQuote ? '\n' : '\n\n')
+const CARD_STATE_TEXT: Record<NonNullable<ChatMessage['cardState']>, string> = {
+    pending: '待确认',
+    confirmed: '已确认',
+    cancelled: '已取消',
+    done: '已执行',
+    error: '执行失败',
+}
+
+function cardTitleOf(msg: ChatMessage): string {
+    if (!msg.proposal) return ''
+    if (msg.undone) return `已撤销 · ${msg.proposal.label}`
+    const state = msg.cardState ? CARD_STATE_TEXT[msg.cardState] : ''
+    return state ? `${state} · ${msg.proposal.label}` : msg.proposal.label
+}
+
+function stepsMetaOf(msg: ChatMessage): string {
+    const steps = msg.steps || []
+    if (!steps.length) return ''
+    const parts = [`${steps.length} 步`]
+    if (steps.some(s => s.status === 'error')) parts.push('含重试')
+    if (msg.usage) parts.push(`${fmtTok(msg.usage.total_tokens)} tokens`)
+    return parts.join(' · ')
+}
+
+/**
+ * Extra detail shown under an assistant bubble in the UI (tool trace +
+ * confirmation card summary/state). Plain / Markdown variants keep the
+ * copied transcript faithful to what the user sees on screen.
+ */
+function formatMessageDetails(msg: ChatMessage, style: 'plain' | 'markdown'): string {
+    const lines: string[] = []
+    if (msg.role === 'assistant') {
+        if (msg.steps?.length) {
+            const title = `执行过程（${stepsMetaOf(msg)}）`
+            lines.push(style === 'markdown' ? `**${title}**` : `${title}：`)
+            msg.steps.forEach((s, i) => {
+                const mark = style === 'markdown'
+                    ? (s.status === 'ok' ? '✅' : s.status === 'error' ? '❌' : '⏳')
+                    : (s.status === 'ok' ? '[成功]' : s.status === 'error' ? '[失败]' : '[进行中]')
+                const dur = s.duration_ms != null ? `（${(s.duration_ms / 1000).toFixed(1)}s）` : ''
+                const sum = s.summary ? `：${s.summary}` : ''
+                lines.push(`${i + 1}. ${mark} ${s.label}${dur}${sum}`)
+            })
+        }
+        if (msg.proposal) {
+            if (lines.length) lines.push('')
+            const title = cardTitleOf(msg)
+            lines.push(style === 'markdown' ? `**${title}**` : `确认卡：${title}`)
+            const quote = (text: string) => (
+                style === 'markdown'
+                    ? text.split('\n').map(l => `> ${l}`)
+                    : text.split('\n')
+            )
+            if (msg.proposal.summary) {
+                if (style === 'markdown') lines.push(...quote(msg.proposal.summary))
+                else lines.push(`摘要：${msg.proposal.summary}`)
+            }
+            const notes = msg.proposal.params?.notes
+            if (notes) {
+                if (style === 'markdown') lines.push(...quote(notes))
+                else lines.push(`备注：${notes}`)
+            }
+            if (msg.cardState && msg.cardState !== 'pending') {
+                const note = msg.undone ? '已撤销本次配置。' : (msg.cardNote || '')
+                if (note) lines.push(`结果：${note}`)
+            }
+        }
+    }
+    return lines.join('\n')
+}
+
+function formatMessage(msg: ChatMessage, style: 'plain' | 'markdown'): string {
+    const label = ROLE_LABEL[msg.role]
+    let block = style === 'markdown' ? `### ${label}\n\n${msg.text}` : `[${label}] ${msg.text}`
+    const details = formatMessageDetails(msg, style)
+    if (details) block += `\n\n${details}`
+    if (msg.role === 'notice' && msg.count && msg.count > 1) block += `\n同类提示 ×${msg.count}`
+    return block
+}
+
+function formatTranscript(msgs: ChatMessage[], style: 'plain' | 'markdown'): string {
+    return msgs.map(m => formatMessage(m, style)).join(style === 'markdown' ? '\n\n---\n\n' : '\n\n')
 }
 
 async function copySelected() {
     const picked = selectedMessages()
     if (!picked.length) return
-    const ok = await writeClipboard(formatTranscript(picked, false))
-    showToast(ok ? `已复制 ${picked.length} 条会话内容` : '复制失败，请检查剪贴板权限')
+    const ok = await writeClipboard(formatTranscript(picked, 'plain'))
+    showToast(ok ? `已复制 ${picked.length} 条完整会话内容` : '复制失败，请检查剪贴板权限')
 }
 
-/** Forward checked messages into the composer as a quoted block for follow-up. */
-function forwardSelected() {
+/** Copy checked messages as share-ready Markdown for pasting into external apps. */
+async function forwardSelected() {
     const picked = selectedMessages()
     if (!picked.length) return
-    const block = `转发内容：\n${formatTranscript(picked, true)}\n\n`
-    const cur = inputText.value.trim()
-    inputText.value = cur ? `${cur}\n\n${block}` : block
+    const ok = await writeClipboard(formatTranscript(picked, 'markdown'))
+    if (!ok) {
+        showToast('复制失败，请检查剪贴板权限')
+        return
+    }
     exitSelectMode()
-    nextTick(() => {
-        autoGrow()
-        const el = inputRef.value
-        el?.focus()
-        el?.setSelectionRange(el.value.length, el.value.length)
-    })
-    showToast(`已转发 ${picked.length} 条到输入框`)
+    showToast(`已复制 ${picked.length} 条为 Markdown，可粘贴到外部转发`)
 }
 
 function onGlobalKeydown(e: KeyboardEvent) {
@@ -1537,12 +1609,12 @@ defineExpose({ open: openPanel, close: closePanel })
                 {{ allSelected ? '取消全选' : '全选' }}
             </button>
             <span class="select-spacer"></span>
-            <button class="sel-act" type="button" :disabled="!selectedCount" @click="copySelected">复制</button>
+            <button class="sel-act" type="button" :disabled="!selectedCount" title="复制完整会话文本（含执行过程、确认卡摘要与结果），可粘贴到外部" @click="copySelected">复制</button>
             <button
                 class="sel-act primary"
                 type="button"
                 :disabled="!selectedCount"
-                title="转发到输入框，可补充说明后发送"
+                title="复制为 Markdown（含完整详情），用于粘贴到外部转发"
                 @click="forwardSelected"
             >转发</button>
             <button class="sel-act" type="button" @click="exitSelectMode">取消</button>
