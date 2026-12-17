@@ -14,12 +14,21 @@
 import { ref, computed, watch, nextTick, onMounted, onUnmounted } from 'vue'
 
 // ---- Types ----
+interface ProposalParams {
+    url?: string
+    summary?: string
+    /** Layer name → full YAML text for apply_config proposals. */
+    layers?: Record<string, string>
+    layers_text?: string
+    notes?: string
+}
+
 interface Proposal {
-    action: 'generate_firmware' | 'download_yaml' | 'compile_project' | 'flash_firmware' | 'import_url'
+    action: 'generate_firmware' | 'download_yaml' | 'compile_project' | 'flash_firmware' | 'import_url' | 'apply_config'
     label: string
     summary: string
     /** Action-specific arguments, e.g. { url } for import_url. */
-    params?: { url?: string }
+    params?: ProposalParams
 }
 
 interface ChatMessage {
@@ -52,6 +61,8 @@ interface WorkspaceSnapshot {
     behavior: Record<string, unknown> | null
     validation_issues: Record<string, unknown>[]
     has_yaml: boolean
+    /** Current YAML text of the six layers, read by the LLM to propose edits. */
+    yaml_layers?: Record<string, string>
 }
 
 const props = defineProps<{
@@ -67,6 +78,8 @@ const props = defineProps<{
     onFlash?: () => Promise<void> | void
     /** Executed after the user confirms an import_url proposal; returns a result note. */
     onImportUrl?: (url: string) => Promise<string | void> | string | void
+    /** Executed after the user confirms an apply_config proposal; applies YAML layers. */
+    onApplyConfig?: (layers: Record<string, string>) => Promise<string | void> | string | void
 }>()
 
 // ---- State ----
@@ -450,9 +463,15 @@ const IMPACT_TEXT: Record<Proposal['action'], string> = {
     compile_project: '将调用本地工具链编译当前工程，生成 .elf/.bin 镜像。',
     flash_firmware: '将通过 pyOCD 烧录上次编译产物到目标板，烧录后回读校验。',
     import_url: '将把该链接下载到后端临时目录，读取其中的 YAML 层并覆盖当前工作区同名层。',
+    apply_config: '将覆盖工作区对应层 YAML 并重新加载模型。',
 }
 
 function impactOf(p: Proposal): string {
+    if (p.action === 'apply_config') {
+        const names = Object.keys(p.params?.layers || {})
+        const layersText = names.length ? names.map(n => `${n}.yaml`).join(' / ') : '对应层'
+        return `将覆盖工作区中的 ${layersText} 并重新加载模型，其余层保持不变；可在 YAML 标签页复核，必要时用 Ctrl+Z 前的版本对照。`
+    }
     return IMPACT_TEXT[p.action] ?? ''
 }
 
@@ -492,6 +511,12 @@ async function resolveProposal(msg: ChatMessage, action: 'confirm' | 'cancel') {
             if (!props.onImportUrl) throw new Error('导入功能未配置')
             const note = await props.onImportUrl(url)
             msg.cardNote = typeof note === 'string' && note ? note : '工程已导入工作区。'
+        } else if (msg.proposal.action === 'apply_config') {
+            const layers = msg.proposal.params?.layers || {}
+            if (!Object.keys(layers).length) throw new Error('没有可应用的配置层')
+            if (!props.onApplyConfig) throw new Error('配置应用功能未配置')
+            const note = await props.onApplyConfig(layers)
+            msg.cardNote = typeof note === 'string' && note ? note : '配置已应用到工作区。'
         }
         msg.cardState = 'done'
     } catch (e: unknown) {
@@ -854,6 +879,7 @@ defineExpose({ open: openPanel, close: closePanel })
                             <template v-else>{{ msg.proposal.label }}</template>
                         </div>
                         <div class="c-summary">{{ msg.proposal.summary }}</div>
+                        <div v-if="msg.proposal.params?.notes" class="c-note">{{ msg.proposal.params.notes }}</div>
                         <!-- Impact hint only while pending: after resolution it reads as a live warning. -->
                         <div v-if="msg.cardState === 'pending'" class="c-impact">影响：{{ impactOf(msg.proposal) }}</div>
 

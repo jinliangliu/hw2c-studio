@@ -44,7 +44,7 @@ flowchart LR
 | **可视化配置** | LQFP64 封装预览、引脚冲突实时校验、时钟树 / PLL 编辑、Flash 双 Bank 分区 |
 | **任务编排** | FreeRTOS 任务 CRUD、全局事件任务分发器、状态机行为建模、HW↔SW 绑定图 |
 | **六层 YAML** | hardware / task / components / bind / params / pubsub 逐层编辑，Ctrl+S 下载、Ctrl+G 生成 |
-| **Luigi 助手** | 读工作区答配置问题；提议生成固件 / 下载 YAML / 编译 / 烧录，确认卡闸门后才执行；支持接入 OpenAI 兼容大模型 |
+| **Luigi 助手** | 读工作区（引脚 / 外设 / 任务 / 校验 / 六层 YAML）答配置问题；可提出工作区配置改动（如「配置成番茄时钟」）、生成固件 / 下载 YAML / 编译 / 烧录，确认卡闸门后才执行；支持 OpenAI 兼容大模型（含 DeepSeek 预设） |
 | **插件市场** | 内置 hw2c examples 插件库（模块 / 驱动 / 业务分类），按需加载到工作区 |
 | **引擎检测** | hw2c 仓库、Python、ARM 工具链、pyOCD 状态巡检 + 安装引导 |
 | **嘉立创工程导入** | 直接上传 EasyEDA Pro `.epro2`，从原理图几何重建网表并生成硬件模型；Schematic 标签页提供 SVG 原理图预览（滚轮缩放、拖拽平移） |

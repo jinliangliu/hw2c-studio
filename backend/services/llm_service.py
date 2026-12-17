@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import json
 import os
-from typing import Any, AsyncIterator
+from typing import Any, AsyncIterator, List
 
 import httpx
 
@@ -22,15 +22,19 @@ Your capabilities:
 1. Answer questions about the current workspace: MCU resources, pins, peripherals, tasks, bindings, clock, flash partitions
 2. Diagnose constraint conflicts and warnings
 3. Propose actions: generate firmware, download YAML, compile, flash firmware, import a project from a URL
-4. Help users understand hw2c concepts and workflows
+4. Propose workspace configuration edits with the apply_workspace_config tool (e.g. "configure this board as a Pomodoro clock")
+5. Help users understand hw2c concepts and workflows
 
 Important constraints:
 - You can only propose actions, never execute them directly. The frontend shows confirmation cards.
+- Workspace edits are proposed with the apply_workspace_config tool: supply the COMPLETE new YAML text for every layer you change (task_yaml, bind_yaml, hardware_yaml, components_yaml, params_yaml, pubsub_yaml); unchanged layers must be omitted. The frontend applies them only after the user confirms the card.
+- Always use the workspace data already present in the system context (MCU, pins, peripherals, tasks, bindings, validation issues and current YAML layers). Never ask the user to paste pins, peripherals, tasks or YAML that are already in the context.
+- When asked to configure the project, inspect the existing pins/peripherals/YAML, keep existing identifiers and schema, then make all needed changes in ONE apply_workspace_config call with a concise Chinese summary.
 - You cannot modify project code or repository directly.
 - You cannot connect to hardware (PLC, SCADA, etc.) directly.
 - Flashing requires explicit user confirmation and uses pyOCD with safety checks.
 
-When users ask about firmware generation, compilation, or flashing, propose the action and explain what will happen. Always be concise and helpful."""
+When users ask for configuration, propose the edit via apply_workspace_config. When users ask about firmware generation, compilation, or flashing, propose that action and explain what will happen. Always reply in the user's language and keep it concise."""
 
 
 # Tool definitions for function calling
@@ -111,6 +115,55 @@ TOOL_DEFINITIONS = [
                     }
                 },
                 "required": ["url"]
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "apply_workspace_config",
+            "description": (
+                "Propose concrete configuration edits for the current workspace. Supply the FULL new YAML "
+                "text for each layer you want to replace; omit layers you do not change. The frontend shows "
+                "a confirmation card and applies the layers only after the user confirms."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "summary": {
+                        "type": "string",
+                        "description": "Short summary in the user's language of what will change and why"
+                    },
+                    "task_yaml": {
+                        "type": "string",
+                        "description": "Complete new task.yaml content (app_tasks, behavior, ...). Omit if unchanged."
+                    },
+                    "bind_yaml": {
+                        "type": "string",
+                        "description": "Complete new bind.yaml content (interrupt, peripheral_assign, routing). Omit if unchanged."
+                    },
+                    "hardware_yaml": {
+                        "type": "string",
+                        "description": "Complete new hardware.yaml content. Only when pin/peripheral/clock changes are required; keep all existing mcu/pins/peripherals. Omit if unchanged."
+                    },
+                    "components_yaml": {
+                        "type": "string",
+                        "description": "Complete new components.yaml content. Omit if unchanged."
+                    },
+                    "params_yaml": {
+                        "type": "string",
+                        "description": "Complete new params.yaml content. Omit if unchanged."
+                    },
+                    "pubsub_yaml": {
+                        "type": "string",
+                        "description": "Complete new pubsub.yaml content. Omit if unchanged."
+                    },
+                    "notes": {
+                        "type": "string",
+                        "description": "Optional remarks the user should know (e.g. pins that still need review)"
+                    }
+                },
+                "required": ["summary"]
             }
         }
     }
@@ -355,36 +408,103 @@ def build_messages(
     return messages
 
 
+def _compact(value: Any, limit: int = 1200) -> str:
+    """Compact JSON for prompt context; truncates oversized structures."""
+    try:
+        text = json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+    except (TypeError, ValueError):
+        text = str(value)
+    if len(text) > limit:
+        return text[:limit] + "…(truncated)"
+    return text
+
+
+_MAX_LAYER_CHARS = 14000
+_MAX_YAML_CHARS = 42000
+
+
 def _format_workspace_context(snapshot: dict[str, Any]) -> str:
-    """Format workspace snapshot as context string for LLM."""
-    parts = []
+    """Format the concrete workspace snapshot for the LLM (not just counts)."""
+    parts: List[str] = []
 
     mcu = snapshot.get("mcu") or {}
-    if mcu.get("part"):
-        parts.append(f"MCU: {mcu['part']}")
-        if mcu.get("core_clock_mhz"):
-            parts.append(f"  Clock: {mcu['core_clock_mhz']} MHz")
-        if mcu.get("flash_kb"):
-            parts.append(f"  Flash: {mcu['flash_kb']} KB")
-        if mcu.get("ram_kb"):
-            parts.append(f"  RAM: {mcu['ram_kb']} KB")
-
-    pins = snapshot.get("pins") or []
-    if pins:
-        parts.append(f"Pins: {len(pins)} total")
+    if mcu:
+        bits = [f"part={mcu.get('part', '?')}"]
+        for key in ("core", "core_clock_mhz", "flash_kb", "ram_kb", "dual_bank"):
+            if mcu.get(key) not in (None, ""):
+                bits.append(f"{key}={mcu.get(key)}")
+        parts.append("MCU: " + ", ".join(bits))
 
     peripherals = snapshot.get("peripherals") or []
     if peripherals:
-        parts.append(f"Peripherals: {len(peripherals)}")
+        lines = ["Peripherals:"]
+        for p in peripherals:
+            lines.append("  - " + _compact(p, 400))
+        parts.append("\n".join(lines))
+
+    pins = snapshot.get("pins") or []
+    if pins:
+        lines = [f"Pins ({len(pins)}):"]
+        for p in pins:
+            seg = [str(p.get("id", ""))]
+            if p.get("function"):
+                seg.append(str(p["function"]))
+            if p.get("label"):
+                seg.append("label=" + str(p["label"]))
+            if p.get("af") not in (None, 0):
+                seg.append("af=" + str(p["af"]))
+            lines.append("  " + " ".join(seg))
+        parts.append("\n".join(lines))
 
     tasks = snapshot.get("tasks") or []
     if tasks:
-        parts.append(f"Tasks: {len(tasks)}")
+        lines = [f"App tasks ({len(tasks)}):"]
+        for t in tasks:
+            lines.append("  - " + _compact(t, 600))
+        parts.append("\n".join(lines))
+
+    for key, title in (
+        ("event_task", "Event task"),
+        ("project", "Project"),
+        ("flash_partitions", "Flash partitions"),
+        ("clock", "Clock"),
+        ("behavior", "Behavior (state machine)"),
+        ("interrupts", "Bind interrupts"),
+        ("peripheral_assign", "Bind peripheral_assign"),
+        ("routings", "Bind routing"),
+    ):
+        value = snapshot.get(key)
+        if value:
+            parts.append(f"{title}: {_compact(value, 1800)}")
 
     issues = snapshot.get("validation_issues") or []
     if issues:
-        errors = [i for i in issues if i.get("severity") == "error"]
-        warns = [i for i in issues if i.get("severity") == "warning"]
-        parts.append(f"Validation: {len(errors)} errors, {len(warns)} warnings")
+        lines = [f"Validation issues ({len(issues)}):"]
+        for issue in issues:
+            sev = issue.get("severity", "info")
+            msg = issue.get("message", "")
+            pin_ids = issue.get("pins") or []
+            suffix = f" [pins: {', '.join(map(str, pin_ids))}]" if pin_ids else ""
+            lines.append(f"  - [{sev}] {msg}{suffix}")
+        parts.append("\n".join(lines))
 
-    return "\n".join(parts) if parts else "No workspace loaded"
+    layers = snapshot.get("yaml_layers") or {}
+    if isinstance(layers, dict) and layers:
+        remaining = _MAX_YAML_CHARS
+        for layer in ("hardware", "task", "components", "bind", "params", "pubsub"):
+            text = layers.get(layer)
+            if not isinstance(text, str) or not text.strip() or remaining <= 0:
+                continue
+            clipped = text[: min(_MAX_LAYER_CHARS, remaining)]
+            remaining -= len(clipped)
+            if len(clipped) < len(text):
+                clipped += "\n…(truncated)"
+            parts.append(f"--- {layer}.yaml (current) ---\n{clipped}")
+
+    if not parts:
+        return "No workspace loaded"
+    parts.append(
+        "Use the workspace data above directly; do not ask the user for pins, peripherals, tasks or YAML "
+        "that are already shown here."
+    )
+    return "\n".join(parts)

@@ -18,6 +18,8 @@ when the user confirms the card and the frontend calls ``POST /api/import/url``.
 
 import asyncio
 import json
+
+import yaml
 from fastapi import APIRouter
 from pydantic import BaseModel, Field
 from typing import Any, Dict, Optional, List
@@ -46,6 +48,8 @@ class WorkspaceSnapshot(BaseModel):
     behavior: Optional[Dict[str, Any]] = None
     validation_issues: List[Dict[str, Any]] = Field(default_factory=list)
     has_yaml: bool = False
+    # Current six-layer YAML text, used by the LLM to propose edits.
+    yaml_layers: Dict[str, str] = Field(default_factory=dict)
 
 
 class ChatRequest(BaseModel):
@@ -142,10 +146,63 @@ _LLM_TOOL_PROPOSALS: Dict[str, tuple[str, str]] = {
 }
 
 
+# Tool argument name → workspace layer key (frontend applies these names).
+_CONFIG_TOOL_LAYERS: Dict[str, str] = {
+    "hardware_yaml": "hardware",
+    "task_yaml": "task",
+    "components_yaml": "components",
+    "bind_yaml": "bind",
+    "params_yaml": "params",
+    "pubsub_yaml": "pubsub",
+}
+_MAX_LAYER_BYTES = 256 * 1024
+
+
+def _apply_config_proposal(arguments: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """Validate an apply_workspace_config tool call into a confirmation card.
+
+    Every supplied layer must parse to a YAML mapping; anything malformed
+    rejects the whole proposal so the workspace is never half-applied.
+    """
+    summary = str(arguments.get("summary") or "").strip()[:500]
+    notes = str(arguments.get("notes") or "").strip()[:800]
+    layers: Dict[str, str] = {}
+    for tool_key, layer in _CONFIG_TOOL_LAYERS.items():
+        value = arguments.get(tool_key)
+        if not isinstance(value, str) or not value.strip():
+            continue
+        if len(value.encode("utf-8")) > _MAX_LAYER_BYTES:
+            return None
+        try:
+            doc = yaml.safe_load(value)
+        except yaml.YAMLError:
+            return None
+        if not isinstance(doc, dict):
+            return None
+        layers[layer] = value
+    if not layers or not summary:
+        return None
+    layers_text = " / ".join(f"{name}.yaml" for name in layers)
+    return {
+        "action": "apply_config",
+        "label": "应用工作区配置",
+        "summary": summary,
+        "params": {
+            "summary": summary,
+            "layers": layers,
+            "layers_text": layers_text,
+            "notes": notes,
+        },
+    }
+
+
 def _proposal_from_tool(
     function_name: str, arguments: Dict[str, Any]
 ) -> Optional[Dict[str, Any]]:
     """Map an LLM tool call to the frontend proposal vocabulary."""
+    if function_name == "apply_workspace_config":
+        return _apply_config_proposal(arguments)
+
     if function_name == "import_from_url":
         url = str(arguments.get("url", "")).strip()
         try:
