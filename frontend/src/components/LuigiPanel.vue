@@ -11,7 +11,7 @@
  * (generate firmware / download YAML) that require explicit confirmation.
  * Luigi never executes anything by itself.
  */
-import { ref, computed, watch, nextTick, onMounted, onUnmounted } from 'vue'
+import { ref, reactive, computed, watch, nextTick, onMounted, onUnmounted } from 'vue'
 
 // ---- Types ----
 interface ProposalParams {
@@ -146,6 +146,48 @@ const selectedCount = computed(() => selectedIds.value.length)
 const allSelected = computed(
     () => messages.value.length > 0 && selectedIds.value.length === messages.value.length,
 )
+
+// ---- Background tasks (background agent runs — pill above composer) ----
+interface BgTask {
+    id: number
+    title: string
+    status: 'running' | 'done' | 'error'
+    startedAt: number
+    finishedAt?: number
+    messageId?: number
+    error?: string
+}
+
+const bgTasks = ref<BgTask[]>([])
+let bgSeq = 0
+let currentAbort: AbortController | null = null
+const showBgTasks = ref(false)
+const nowTick = ref(Date.now())
+let clockTimer: number | undefined
+
+const runningBgCount = computed(() => bgTasks.value.filter(t => t.status === 'running').length)
+const bgTasksNewest = computed(() => [...bgTasks.value].reverse())
+
+function fmtElapsed(t: BgTask): string {
+    const end = t.finishedAt ?? nowTick.value
+    const s = Math.max(0, Math.floor((end - t.startedAt) / 1000))
+    if (s < 60) return `${s} 秒`
+    return `${Math.floor(s / 60)} 分 ${s % 60} 秒`
+}
+
+// ---- Message minimap (right-edge ticks) + floating scroll-to-bottom ----
+interface MapTick {
+    id: number
+    role: ChatMessage['role']
+    topPct: number
+    inView: boolean
+    tip: string
+}
+
+const atBottom = ref(true)
+const minimapTicks = ref<MapTick[]>([])
+const minimapViewport = ref({ top: 0, height: 0 })
+let minimapRaf = 0
 
 // ---- LLM Configuration ----
 interface LLMConfig {
@@ -411,16 +453,93 @@ function scrollToEnd(smooth = false) {
         log.scrollTop = target
     }
     unseen.value = false
+    atBottom.value = true
+    scheduleMinimap()
 }
 
 function onLogScroll() {
+    const bottom = isAtBottom()
+    atBottom.value = bottom
     // User scrolled up while new content arrives → mark unseen instead of dragging.
-    if (!isAtBottom()) unseen.value = true
+    if (!bottom) unseen.value = true
     else unseen.value = false
+    scheduleMinimap()
 }
 
 function scrollToLatest() {
     scrollToEnd(true)
+}
+
+// ---- Minimap: ticks for each message + current viewport indicator ----
+function scheduleMinimap() {
+    if (minimapRaf) return
+    minimapRaf = requestAnimationFrame(() => {
+        minimapRaf = 0
+        updateMinimap()
+    })
+}
+
+function updateMinimap() {
+    const log = logRef.value
+    if (!log) return
+    const sh = log.scrollHeight || 1
+    const ch = log.clientHeight || 1
+    const st = log.scrollTop
+    const logRect = log.getBoundingClientRect()
+
+    minimapViewport.value = {
+        top: Math.max(0, Math.min(98, (st / sh) * 100)),
+        height: Math.min(100, Math.max(5, (ch / sh) * 100)),
+    }
+
+    const els = Array.from(log.querySelectorAll<HTMLElement>('.luigi-msg[data-msg-id]'))
+    const byId = new Map(messages.value.map(m => [m.id, m]))
+    const ticks: MapTick[] = []
+    for (const el of els) {
+        const id = Number(el.dataset.msgId)
+        const msg = byId.get(id)
+        if (!msg) continue
+        const rect = el.getBoundingClientRect()
+        const center = rect.top - logRect.top + st + rect.height / 2
+        const pct = Math.min(98.5, Math.max(1.5, (center / sh) * 100))
+        const inView = center >= st - 4 && center <= st + ch + 4
+        const preview = msg.text.replace(/\s+/g, ' ').trim().slice(0, 26)
+        ticks.push({
+            id,
+            role: msg.role,
+            topPct: pct,
+            inView,
+            tip: `${ROLE_LABEL[msg.role]}：${preview}${msg.text.length > 26 ? '…' : ''}`,
+        })
+    }
+    minimapTicks.value = ticks
+}
+
+function jumpToMessage(id: number) {
+    const log = logRef.value
+    if (!log) return
+    const el = log.querySelector<HTMLElement>(`.luigi-msg[data-msg-id="${id}"]`)
+    if (!el) return
+    const logRect = log.getBoundingClientRect()
+    const rect = el.getBoundingClientRect()
+    const target = log.scrollTop + (rect.top - logRect.top) - 24
+    log.scrollTo({ top: Math.max(0, target), behavior: 'smooth' })
+}
+
+// ---- Background task actions ----
+function stopBgTask(t: BgTask) {
+    if (t.status === 'running' && currentAbort) {
+        currentAbort.abort()
+    }
+}
+
+function jumpToBgTask(t: BgTask) {
+    showBgTasks.value = false
+    if (t.status === 'running') {
+        scrollToLatest()
+        return
+    }
+    if (t.messageId != null) jumpToMessage(t.messageId)
 }
 
 // ---- Auto-grow input (64–180px, then internal scroll) ----
@@ -444,11 +563,15 @@ interface AgentFinal {
     mode?: string
 }
 
-async function requestAgentClassic(body: Record<string, unknown>): Promise<AgentFinal> {
+async function requestAgentClassic(
+    body: Record<string, unknown>,
+    signal?: AbortSignal,
+): Promise<AgentFinal> {
     const resp = await fetch('/api/assistant/chat', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(body),
+        signal,
     })
     if (!resp.ok) {
         const t = await resp.text()
@@ -475,11 +598,13 @@ function handleStreamEvent(name: string, data: any): AgentFinal | null {
 async function requestAgentStream(
     body: Record<string, unknown>,
     onUpdate?: () => void,
+    signal?: AbortSignal,
 ): Promise<AgentFinal> {
     const resp = await fetch('/api/assistant/chat/stream', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(body),
+        signal,
     })
     if (!resp.ok || !resp.body) {
         const t = await resp.text().catch(() => '')
@@ -517,14 +642,16 @@ async function requestAgentStream(
 async function requestAgent(
     body: Record<string, unknown>,
     onUpdate?: () => void,
+    signal?: AbortSignal,
 ): Promise<AgentFinal> {
     try {
-        return await requestAgentStream(body, onUpdate)
+        return await requestAgentStream(body, onUpdate, signal)
     } catch (e: unknown) {
+        if (signal?.aborted) throw e
         const status = (e as { status?: number } | null)?.status
         // Older backend without /chat/stream → fall back to the JSON endpoint.
         if (status === 404 || status === 405 || status === 501) {
-            return await requestAgentClassic(body)
+            return await requestAgentClassic(body, signal)
         }
         throw e
     }
@@ -547,6 +674,20 @@ async function send() {
     busy.value = true
     liveSteps.value = []
     liveStatus.value = '正在思考…'
+
+    // Register as a background task: it keeps streaming even if the drawer is
+    // closed; the pill above the composer lists running/finished tasks and can
+    // stop the active run.
+    const bgTask = reactive<BgTask>({
+        id: ++bgSeq,
+        title: text.length > 42 ? `${text.slice(0, 42)}…` : text,
+        status: 'running',
+        startedAt: Date.now(),
+    })
+    bgTasks.value.push(bgTask)
+    if (bgTasks.value.length > 12) bgTasks.value = bgTasks.value.slice(-12)
+    const controller = new AbortController()
+    currentAbort = controller
 
     try {
         // Build request body with optional LLM config
@@ -593,13 +734,15 @@ async function send() {
 
         const followIfAtBottom = () => {
             if (wasAtBottom && isAtBottom()) nextTick(() => scrollToEnd(false))
+            scheduleMinimap()
         }
-        let data = await requestAgent(requestBody, followIfAtBottom)
+        let data = await requestAgent(requestBody, followIfAtBottom, controller.signal)
         // Resumable task loop: the backend returns task.status === 'continue'
         // when a round ended on a budget hard stop. Keep the same assistant
         // reply (no extra user bubble) and continue until done/awaiting/blocked.
         let rounds = 0
         while (data.task && data.task.status === 'continue' && rounds < 5) {
+            if (controller.signal.aborted) throw new DOMException('已停止', 'AbortError')
             rounds += 1
             const contTask = data.task
             liveStatus.value = `第 ${contTask.round}/${contTask.max_rounds} 轮预算用完，自动继续下一步…`
@@ -607,7 +750,7 @@ async function send() {
                 ...requestBody,
                 task: contTask,
                 continue_task: true,
-            }, followIfAtBottom)
+            }, followIfAtBottom, controller.signal)
         }
 
         const msg: ChatMessage = {
@@ -623,6 +766,9 @@ async function send() {
             msg.cardState = 'pending'
         }
         messages.value.push(msg)
+        bgTask.status = 'done'
+        bgTask.finishedAt = Date.now()
+        bgTask.messageId = msg.id
         // Follow mode: only scroll if the user was at the bottom when they sent
         // (and hasn't scrolled up since). Otherwise keep them reading history and
         // mark the new reply as unseen. Double rAF: first frame lets Vue patch the
@@ -633,13 +779,26 @@ async function send() {
         } else {
             unseen.value = true
         }
+        nextTick(scheduleMinimap)
     } catch (e: unknown) {
-        const text = e instanceof Error ? e.message : String(e)
-        addNotice(`没能联系上 Luigi 后端：${text}`, 'err')
+        const aborted = controller.signal.aborted
+            || (e as { name?: string } | null)?.name === 'AbortError'
+        bgTask.status = 'error'
+        bgTask.finishedAt = Date.now()
+        if (aborted) {
+            bgTask.error = '已停止'
+            showToast('已停止当前任务')
+        } else {
+            const text = e instanceof Error ? e.message : String(e)
+            bgTask.error = text.slice(0, 80)
+            addNotice(`没能联系上 Luigi 后端：${text}`, 'err')
+        }
     } finally {
+        if (currentAbort === controller) currentAbort = null
         busy.value = false
         liveSteps.value = []
         liveStatus.value = ''
+        nextTick(scheduleMinimap)
     }
 }
 
@@ -811,17 +970,30 @@ function onFabClick() {
 // The parent builds the snapshot; Luigi only reads it.
 
 // ---- Lifecycle ----
+let logObserver: ResizeObserver | undefined
+
 onMounted(() => {
     reduceMotion.value = window.matchMedia('(prefers-reduced-motion: reduce)').matches
     loadPersisted()
     nextTick(autoGrow)
     window.addEventListener('keydown', onGlobalKeydown)
+    nextTick(() => {
+        updateMinimap()
+        if (typeof ResizeObserver !== 'undefined' && logRef.value) {
+            logObserver = new ResizeObserver(() => scheduleMinimap())
+            logObserver.observe(logRef.value)
+        }
+    })
 })
 
 onUnmounted(() => {
     clearTimers()
     if (toastTimer) clearTimeout(toastTimer)
     if (copyTimer) clearTimeout(copyTimer)
+    if (clockTimer) clearInterval(clockTimer)
+    if (minimapRaf) cancelAnimationFrame(minimapRaf)
+    logObserver?.disconnect()
+    currentAbort?.abort()
     window.removeEventListener('keydown', onGlobalKeydown)
 })
 
@@ -831,7 +1003,25 @@ watch(() => messages.value.map(m => m.id), ids => {
     selectedIds.value = selectedIds.value.filter(id => alive.has(id))
     if (!ids.length) selectMode.value = false
 })
-watch(open, v => { if (!v) exitSelectMode() })
+watch(open, v => {
+    if (!v) {
+        exitSelectMode()
+        showBgTasks.value = false
+    }
+    nextTick(scheduleMinimap)
+})
+watch(messages, () => nextTick(scheduleMinimap), { deep: true })
+watch([busy, liveSteps, liveStatus, selectMode], () => nextTick(scheduleMinimap))
+// 1s clock only while a background task is running (task durations in pill popover).
+watch(runningBgCount, count => {
+    if (count > 0 && !clockTimer) {
+        nowTick.value = Date.now()
+        clockTimer = window.setInterval(() => { nowTick.value = Date.now() }, 1000)
+    } else if (count === 0 && clockTimer) {
+        clearInterval(clockTimer)
+        clockTimer = undefined
+    }
+}, { immediate: true })
 
 const canSend = computed(() => inputText.value.trim().length > 0 && !busy.value)
 const hasMessages = computed(() => messages.value.length > 0)
@@ -1207,9 +1397,10 @@ defineExpose({ open: openPanel, close: closePanel })
             </div>
         </div>
 
-        <!-- Message log -->
-        <div ref="logRef" class="luigi-log" @scroll="onLogScroll">
-            <div v-if="!hasMessages" class="luigi-intro">
+        <!-- Message log + minimap rail -->
+        <div class="luigi-log-wrap">
+            <div ref="logRef" class="luigi-log" @scroll="onLogScroll">
+                <div v-if="!hasMessages" class="luigi-intro">
                 <strong>Luigi</strong><br />
                 我是 HW2C Studio 的内置助手。可以问我当前工程配置：MCU 资源、引脚、外设、
                 FreeRTOS 任务、绑定、时钟、Flash 分区，也能诊断约束冲突。<br />
@@ -1224,6 +1415,7 @@ defineExpose({ open: openPanel, close: closePanel })
                 v-for="(msg, index) in messages"
                 :key="msg.id"
                 class="luigi-msg"
+                :data-msg-id="msg.id"
                 :class="[
                     msg.role, msg.noticeLevel || '',
                     { selectable: selectMode, selected: selectMode && isSelected(msg.id) },
@@ -1364,6 +1556,26 @@ defineExpose({ open: openPanel, close: closePanel })
                     </li>
                 </ol>
             </div>
+            </div>
+
+            <!-- Right-edge message minimap: one tick per message, click to jump -->
+            <div v-if="messages.length" class="log-minimap" role="navigation" aria-label="消息定位">
+                <div
+                    class="minimap-viewport"
+                    :style="{ top: minimapViewport.top + '%', height: minimapViewport.height + '%' }"
+                ></div>
+                <button
+                    v-for="t in minimapTicks"
+                    :key="t.id"
+                    type="button"
+                    class="map-tick"
+                    :class="[t.role, { active: t.inView }]"
+                    :style="{ top: t.topPct + '%' }"
+                    :title="t.tip"
+                    :aria-label="t.tip"
+                    @click="jumpToMessage(t.id)"
+                ></button>
+            </div>
         </div>
 
         <!-- Transient action feedback (copy / forward) -->
@@ -1371,6 +1583,57 @@ defineExpose({ open: openPanel, close: closePanel })
 
         <!-- Composer: one card — input + buttons share one border -->
         <div class="luigi-foot">
+            <button
+                v-if="!atBottom"
+                class="scroll-down-btn"
+                type="button"
+                title="滚动到最新"
+                aria-label="滚动到最新"
+                @click="scrollToLatest"
+            >
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M12 5v14M6 13l6 6 6-6" />
+                </svg>
+            </button>
+
+            <!-- Background tasks: pill + popover list -->
+            <div v-if="bgTasks.length && (runningBgCount > 0 || showBgTasks)" class="bg-tasks-wrap">
+                <button
+                    class="bg-pill"
+                    :class="{ running: runningBgCount > 0 }"
+                    type="button"
+                    :aria-expanded="showBgTasks"
+                    @click="showBgTasks = !showBgTasks"
+                >
+                    <svg class="bg-clock" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                        <circle cx="12" cy="12" r="9" />
+                        <path d="M12 7v5l3 2" />
+                    </svg>
+                    <span>{{ runningBgCount > 0 ? `${runningBgCount} 个后台任务运行中` : `${bgTasks.length} 个后台任务已完成` }}</span>
+                    <svg class="bg-caret" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                        <path d="M6 9l6 6 6-6" />
+                    </svg>
+                </button>
+                <div v-if="showBgTasks" class="bg-pop">
+                    <div class="bg-pop-head">后台任务</div>
+                    <ul class="bg-list">
+                        <li v-for="t in bgTasksNewest" :key="t.id" class="bg-item">
+                            <span class="bg-dot" :class="t.status" aria-hidden="true"></span>
+                            <div class="bg-info">
+                                <div class="bg-title" :title="t.title">{{ t.title }}</div>
+                                <div class="bg-meta">
+                                    <template v-if="t.status === 'running'">运行中 · {{ fmtElapsed(t) }}</template>
+                                    <template v-else-if="t.status === 'done'">已完成 · {{ fmtElapsed(t) }}</template>
+                                    <template v-else>{{ t.error ? `失败：${t.error}` : '已失败' }}</template>
+                                </div>
+                            </div>
+                            <button v-if="t.status === 'running'" class="bg-act stop" type="button" @click="stopBgTask(t)">停止</button>
+                            <button v-else-if="t.messageId != null" class="bg-act" type="button" @click="jumpToBgTask(t)">查看</button>
+                        </li>
+                    </ul>
+                </div>
+            </div>
+
             <div class="luigi-composer" :class="{ focused: false }">
                 <textarea
                     ref="inputRef"
@@ -1716,11 +1979,60 @@ defineExpose({ open: openPanel, close: closePanel })
 }
 
 /* ---- Message log ---- */
+.luigi-log-wrap {
+    position: relative;
+    flex: 1;
+    min-height: 0;
+    display: flex;
+}
 .luigi-log {
-    flex: 1; overflow-y: auto;
-    padding: 12px;
+    flex: 1; min-width: 0; overflow-y: auto;
+    padding: 12px 18px 12px 12px;
     display: flex; flex-direction: column; gap: 14px;
 }
+
+/* Right-edge message minimap: ticks per message + current viewport bar */
+.log-minimap {
+    position: absolute;
+    top: 8px; bottom: 8px; right: 2px;
+    width: 14px;
+    z-index: 3;
+    pointer-events: none;
+}
+.minimap-viewport {
+    position: absolute;
+    right: 1px;
+    width: 2px;
+    min-height: 10px;
+    border-radius: 2px;
+    background: rgba(148, 163, 184, .22);
+    pointer-events: none;
+    transition: top .05s linear, height .05s linear;
+}
+.map-tick {
+    position: absolute;
+    right: 0;
+    width: 14px; height: 8px;
+    margin: 0; padding: 0;
+    border: 0; background: transparent;
+    cursor: pointer;
+    pointer-events: auto;
+    transform: translateY(-50%);
+    display: flex; align-items: center; justify-content: flex-end;
+}
+.map-tick::after {
+    content: "";
+    display: block;
+    width: 7px; height: 2px;
+    border-radius: 1px;
+    background: var(--text-dim);
+    opacity: .45;
+    transition: width .12s ease, opacity .12s ease, background .12s ease;
+}
+.map-tick.user::after { background: #60a5fa; }
+.map-tick.notice::after { background: var(--orange); }
+.map-tick.active::after { width: 10px; opacity: 1; }
+.map-tick:hover::after { width: 12px; opacity: 1; background: var(--green); }
 .luigi-intro {
     font-size: 12px; line-height: 1.8; color: var(--text-dim);
     background: var(--bg-input);
@@ -1821,7 +2133,7 @@ defineExpose({ open: openPanel, close: closePanel })
 
 /* ---- Toast ---- */
 .luigi-toast {
-    position: absolute; left: 50%; bottom: 98px;
+    position: absolute; left: 50%; bottom: 128px;
     transform: translateX(-50%);
     padding: 5px 12px; border-radius: 99px;
     background: rgba(15, 20, 30, .94); color: var(--text);
@@ -1970,9 +2282,103 @@ defineExpose({ open: openPanel, close: closePanel })
 
 /* ---- Composer: one card, input + buttons share one border ---- */
 .luigi-foot {
+    position: relative;
     padding: 10px 12px 12px;
     border-top: 1px solid var(--border);
 }
+
+/* Floating scroll-to-latest button (shown when the log is scrolled up) */
+.scroll-down-btn {
+    position: absolute;
+    right: 20px;
+    top: -38px;
+    z-index: 4;
+    width: 28px; height: 28px; padding: 0;
+    display: grid; place-items: center;
+    border: 1px solid var(--border);
+    border-radius: 50%;
+    background: var(--bg-card);
+    color: var(--text-dim);
+    cursor: pointer;
+    box-shadow: 0 2px 10px rgba(0, 0, 0, .35);
+    transition: color .15s, border-color .15s, background .15s;
+}
+.scroll-down-btn:hover {
+    color: var(--text);
+    border-color: var(--accent);
+    background: var(--bg-input);
+}
+.scroll-down-btn svg { width: 14px; height: 14px; display: block; }
+
+/* ---- Background tasks pill + popover ---- */
+.bg-tasks-wrap { position: relative; }
+.bg-pill {
+    display: inline-flex; align-items: center; gap: 5px;
+    margin-bottom: 7px;
+    padding: 4px 10px;
+    border: 1px solid var(--border);
+    border-radius: 99px;
+    background: var(--bg-input);
+    color: var(--text-dim);
+    font-size: 11.5px; font-weight: 500;
+    cursor: pointer;
+    transition: color .15s, border-color .15s, background .15s;
+}
+.bg-pill:hover { color: var(--text); border-color: var(--accent); }
+.bg-pill.running { color: var(--text); }
+.bg-clock { width: 12px; height: 12px; display: block; }
+.bg-pill.running .bg-clock { color: var(--green); }
+.bg-caret { width: 11px; height: 11px; display: block; opacity: .7; }
+
+.bg-pop {
+    position: absolute;
+    left: 0; right: 0;
+    bottom: calc(100% + 2px);
+    z-index: 8;
+    max-height: 230px;
+    overflow-y: auto;
+    background: var(--bg-card);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    box-shadow: 0 8px 24px rgba(0, 0, 0, .4);
+    padding: 6px;
+}
+.bg-pop-head {
+    font-size: 10.5px; font-weight: 700; letter-spacing: .04em;
+    color: var(--text-dim);
+    padding: 2px 6px 6px;
+}
+.bg-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 2px; }
+.bg-item {
+    display: flex; align-items: center; gap: 7px;
+    padding: 5px 6px;
+    border-radius: 6px;
+}
+.bg-item:hover { background: var(--bg-input); }
+.bg-dot { flex: none; width: 7px; height: 7px; border-radius: 50%; background: var(--text-dim); }
+.bg-dot.running { background: var(--green); animation: bg-pulse 1.6s ease-in-out infinite; }
+@keyframes bg-pulse {
+    0%, 100% { opacity: 1; }
+    50% { opacity: .35; }
+}
+.bg-dot.done { background: var(--green); opacity: .6; }
+.bg-dot.error { background: var(--red); }
+.bg-info { flex: 1; min-width: 0; }
+.bg-title {
+    font-size: 12px; color: var(--text);
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.bg-meta { font-size: 10.5px; color: var(--text-dim); margin-top: 1px; }
+.bg-act {
+    flex: none;
+    padding: 2px 8px;
+    border: 1px solid var(--border); border-radius: 5px;
+    background: transparent; color: var(--text-dim);
+    font-size: 10.5px; font-weight: 600;
+    cursor: pointer;
+}
+.bg-act:hover { color: var(--text); border-color: var(--accent); }
+.bg-act.stop:hover { color: var(--red); border-color: var(--red); }
 .luigi-composer {
     display: flex; flex-direction: column;
     padding: 8px 8px 7px;
