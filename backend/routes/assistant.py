@@ -158,30 +158,86 @@ _CONFIG_TOOL_LAYERS: Dict[str, str] = {
 _MAX_LAYER_BYTES = 256 * 1024
 
 
-def _apply_config_proposal(arguments: Dict[str, Any]) -> Optional[Dict[str, Any]]:
-    """Validate an apply_workspace_config tool call into a confirmation card.
+_LAYER_ALIASES: Dict[str, str] = {
+    "hardware_yaml": "hardware", "hardware": "hardware",
+    "task_yaml": "task", "task": "task",
+    "components_yaml": "components", "components": "components",
+    "bind_yaml": "bind", "bind": "bind",
+    "params_yaml": "params", "params": "params",
+    "pubsub_yaml": "pubsub", "pubsub": "pubsub",
+}
 
-    Every supplied layer must parse to a YAML mapping; anything malformed
-    rejects the whole proposal so the workspace is never half-applied.
-    """
+# If the model only describes the edit ("下面是我要提交的配置改动 / 会弹出确认卡")
+# without actually calling the tool, one forced tool call is attempted.
+_PENDING_CARD_HINTS = ("确认卡", "提交的配置改动", "配置改动如下", "下面是配置")
+
+
+def _strip_code_fence(text: str) -> str:
+    """Drop a wrapping ```yaml ... ``` fence LLMs like to add around YAML."""
+    stripped = text.strip()
+    if not stripped.startswith("```"):
+        return text
+    lines = stripped.splitlines()
+    if lines and lines[0].strip().startswith("```"):
+        lines = lines[1:]
+    if lines and lines[-1].strip() == "```":
+        lines = lines[:-1]
+    return "\n".join(lines).strip()
+
+
+def _collect_layers(arguments: Dict[str, Any]) -> tuple[Dict[str, str], list[str]]:
+    """Collect and validate layer YAML from tool arguments (never partial)."""
+    raw: Dict[str, Any] = {}
+    nested = arguments.get("layers") or arguments.get("yaml_layers")
+    if isinstance(nested, dict):
+        for key, value in nested.items():
+            raw[str(key)] = value
+    for key in _LAYER_ALIASES:
+        value = arguments.get(key)
+        if isinstance(value, str) and value.strip():
+            raw.setdefault(key, value)
+
+    layers: Dict[str, str] = {}
+    errors: list[str] = []
+    for key, value in raw.items():
+        layer = _LAYER_ALIASES.get(str(key))
+        if layer is None:
+            continue
+        if not isinstance(value, str):
+            errors.append(f"{key} is not a string")
+            continue
+        text = _strip_code_fence(value)
+        if not text:
+            continue
+        if len(text.encode("utf-8")) > _MAX_LAYER_BYTES:
+            errors.append(f"{layer}.yaml exceeds the 256 KB limit")
+            continue
+        try:
+            doc = yaml.safe_load(text)
+        except yaml.YAMLError as exc:
+            first = str(exc).splitlines()[0][:140]
+            errors.append(f"{layer}.yaml is not valid YAML ({first})")
+            continue
+        if not isinstance(doc, dict):
+            errors.append(f"{layer}.yaml must be a YAML mapping")
+            continue
+        layers[layer] = text
+    return layers, errors
+
+
+def _apply_config_proposal_ex(
+    arguments: Dict[str, Any],
+) -> tuple[Optional[Dict[str, Any]], str]:
+    """Validate an apply_workspace_config tool call; returns (proposal, error)."""
     summary = str(arguments.get("summary") or "").strip()[:500]
     notes = str(arguments.get("notes") or "").strip()[:800]
-    layers: Dict[str, str] = {}
-    for tool_key, layer in _CONFIG_TOOL_LAYERS.items():
-        value = arguments.get(tool_key)
-        if not isinstance(value, str) or not value.strip():
-            continue
-        if len(value.encode("utf-8")) > _MAX_LAYER_BYTES:
-            return None
-        try:
-            doc = yaml.safe_load(value)
-        except yaml.YAMLError:
-            return None
-        if not isinstance(doc, dict):
-            return None
-        layers[layer] = value
-    if not layers or not summary:
-        return None
+    if not summary:
+        return None, "summary is required"
+    layers, errors = _collect_layers(arguments)
+    if errors:
+        return None, "; ".join(errors)
+    if not layers:
+        return None, "no YAML layer was provided (task_yaml / bind_yaml / hardware_yaml / components_yaml / params_yaml / pubsub_yaml)"
     layers_text = " / ".join(f"{name}.yaml" for name in layers)
     return {
         "action": "apply_config",
@@ -193,7 +249,17 @@ def _apply_config_proposal(arguments: Dict[str, Any]) -> Optional[Dict[str, Any]
             "layers_text": layers_text,
             "notes": notes,
         },
-    }
+    }, ""
+
+
+def _apply_config_proposal(arguments: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """Validate an apply_workspace_config tool call into a confirmation card.
+
+    Every supplied layer must parse to a YAML mapping; anything malformed
+    rejects the whole proposal so the workspace is never half-applied.
+    """
+    proposal, _ = _apply_config_proposal_ex(arguments)
+    return proposal
 
 
 def _proposal_from_tool(
@@ -264,37 +330,127 @@ async def chat(req: ChatRequest) -> ChatResponse:
                 workspace_snapshot=workspace,
                 conversation_history=req.conversation_history,
             )
-            # Call LLM with tools enabled
+            # Call LLM with tools enabled. A rejected apply_workspace_config
+            # call (truncated JSON, fenced YAML, invalid layer) or a reply that
+            # only announces a card gets one forced retry so the confirmation
+            # card is not silently lost.
             result = await call_llm(messages, config, stream=False, tools=TOOL_DEFINITIONS)
+            forced_choice = {"type": "function", "function": {"name": "apply_workspace_config"}}
+            for attempt in range(2):
+                if isinstance(result, dict) and result.get("tool_calls"):
+                    tool_calls = result.get("tool_calls") or []
+                    first_call = tool_calls[0] if tool_calls else {}
+                    fn = (first_call.get("function") or {}).get("name", "")
+                    raw_args = (first_call.get("function") or {}).get("arguments") or "{}"
+                    arguments: Optional[Dict[str, Any]] = None
+                    parse_err = ""
+                    if isinstance(raw_args, dict):
+                        arguments = dict(raw_args)
+                    elif isinstance(raw_args, str):
+                        try:
+                            parsed_args = json.loads(raw_args)
+                            arguments = parsed_args if isinstance(parsed_args, dict) else None
+                            if arguments is None:
+                                parse_err = "arguments JSON is not an object"
+                        except ValueError as exc:
+                            parse_err = f"arguments are not valid JSON (possibly truncated): {exc}"
 
-            # Check if model wants to call tools
-            if isinstance(result, dict) and "tool_calls" in result:
-                tool_calls = result.get("tool_calls") or []
-                if tool_calls:
-                    first_call = tool_calls[0]
-                    function_name = first_call["function"]["name"]
-                    raw_args = first_call["function"].get("arguments") or "{}"
-                    try:
-                        arguments = json.loads(raw_args) if isinstance(raw_args, str) else dict(raw_args)
-                    except (TypeError, ValueError):
-                        arguments = {}
-
-                    proposal = _proposal_from_tool(function_name, arguments)
-                    reply = result.get("content") or (
-                        f"我可以{proposal['label']}，请在确认卡中确认后执行。"
-                        if proposal
-                        else "这个请求没能转成可执行动作，请补充说明。"
+                    proposal = (
+                        _proposal_from_tool(fn, arguments)
+                        if arguments is not None
+                        else None
                     )
+                    if proposal is not None:
+                        reply = result.get("content") or (
+                            f"我可以{proposal['label']}，请在确认卡中确认后执行。"
+                        )
+                        return ChatResponse(
+                            reply=reply,
+                            proposal=proposal,
+                            out_of_scope=None,
+                            mode="llm",
+                        )
+
+                    if fn == "apply_workspace_config" and attempt == 0:
+                        if arguments is None:
+                            reason = parse_err or "arguments could not be parsed"
+                        else:
+                            _, reason = _apply_config_proposal_ex(arguments)
+                        print(
+                            f"[luigi] apply_workspace_config rejected "
+                            f"(attempt {attempt + 1}): {reason[:300]}",
+                            flush=True,
+                        )
+                        call_id = first_call.get("id") or "call_0"
+                        messages = list(messages) + [
+                            {
+                                "role": "assistant",
+                                "content": result.get("content") or "",
+                                "tool_calls": tool_calls,
+                            },
+                            {
+                                "role": "tool",
+                                "tool_call_id": call_id,
+                                "content": (
+                                    f"ERROR: {reason}. Call apply_workspace_config again with a concise, "
+                                    "valid call: summary plus complete, markdown-fence-free YAML strings "
+                                    "for ONLY the layers that change (task_yaml / bind_yaml / "
+                                    "components_yaml / params_yaml / pubsub_yaml; omit hardware_yaml "
+                                    "unless pins, peripherals or clock must change)."
+                                ),
+                            },
+                        ]
+                        result = await call_llm(
+                            messages,
+                            config,
+                            stream=False,
+                            tools=TOOL_DEFINITIONS,
+                            tool_choice=forced_choice,
+                        )
+                        continue
+
+                    content = result.get("content") or ""
                     return ChatResponse(
-                        reply=reply,
-                        proposal=proposal,
+                        reply=content or "这个请求没能转成可执行动作，请补充说明。",
+                        proposal=None,
                         out_of_scope=None,
                         mode="llm",
                     )
 
-            # Regular text response
+                # Plain text response
+                text = result if isinstance(result, str) else str(result)
+                if attempt == 0 and any(hint in text for hint in _PENDING_CARD_HINTS):
+                    print(
+                        "[luigi] model announced a config card without calling "
+                        "apply_workspace_config; forcing a tool call",
+                        flush=True,
+                    )
+                    messages = list(messages) + [
+                        {"role": "assistant", "content": text},
+                        {
+                            "role": "user",
+                            "content": (
+                                "请直接调用 apply_workspace_config 工具提交刚才描述的配置改动"
+                                "（完整 YAML，只包含改动的层，不要 markdown 代码围栏）。"
+                            ),
+                        },
+                    ]
+                    result = await call_llm(
+                        messages,
+                        config,
+                        stream=False,
+                        tools=TOOL_DEFINITIONS,
+                        tool_choice=forced_choice,
+                    )
+                    continue
+                return ChatResponse(
+                    reply=text,
+                    proposal=None,
+                    out_of_scope=None,
+                    mode="llm",
+                )
             return ChatResponse(
-                reply=result if isinstance(result, str) else str(result),
+                reply="这个请求没能转成可执行动作，请补充说明。",
                 proposal=None,
                 out_of_scope=None,
                 mode="llm",

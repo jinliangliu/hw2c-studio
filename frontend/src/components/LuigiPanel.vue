@@ -183,7 +183,29 @@ function loadLLMConfig() {
         if (!raw) return
         const data = JSON.parse(raw)
         llmConfig.value = { ...llmConfig.value, ...data }
+        normalizeLLMConfig()
     } catch { /* ignore */ }
+}
+
+/** Migrate stored values written before the DeepSeek preset was aligned. */
+function normalizeLLMConfig() {
+    const cfg = llmConfig.value
+    let changed = false
+    if (cfg.provider === 'deepseek') {
+        if (cfg.model === 'deepseek-v4-flash') {
+            cfg.model = 'deepseek-flash'
+            changed = true
+        }
+        if (!cfg.base_url || cfg.base_url === 'https://api.deepseek.com/v1') {
+            cfg.base_url = 'https://api.deepseek.com'
+            changed = true
+        }
+        if (cfg.max_tokens === 2048) {
+            cfg.max_tokens = 4096
+            changed = true
+        }
+    }
+    if (changed) saveLLMConfig()
 }
 
 function saveLLMConfig() {

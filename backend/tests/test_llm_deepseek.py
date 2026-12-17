@@ -45,8 +45,18 @@ def test_payload_disables_thinking_for_deepseek() -> None:
     # echo reasoning_content, which Luigi's plain history does not carry.
     assert payload["thinking"] == {"type": "disabled"}
     assert payload["tool_choice"] == "auto"
-    assert payload["max_tokens"] == 4096
+    # DeepSeek tool calls that rewrite YAML need room; the API's non-thinking
+    # default is 8K, so a smaller configured value is floored to 8192.
+    assert payload["max_tokens"] == 8192
     assert payload["model"] == "deepseek-flash"
+
+
+def test_deepseek_without_tools_keeps_configured_max_tokens() -> None:
+    cfg = LLMConfig(provider="deepseek", api_key="sk-test", max_tokens=4096)
+    payload = _build_payload([{"role": "user", "content": "hi"}], cfg)
+    assert payload["max_tokens"] == 4096
+    larger = LLMConfig(provider="deepseek", api_key="sk-test", max_tokens=12000)
+    assert _build_payload([], larger, tools=TOOLS)["max_tokens"] == 12000
 
 
 def test_payload_omits_thinking_for_openai() -> None:

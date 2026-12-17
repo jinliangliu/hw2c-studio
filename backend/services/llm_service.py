@@ -30,6 +30,7 @@ Important constraints:
 - Workspace edits are proposed with the apply_workspace_config tool: supply the COMPLETE new YAML text for every layer you change (task_yaml, bind_yaml, hardware_yaml, components_yaml, params_yaml, pubsub_yaml); unchanged layers must be omitted. The frontend applies them only after the user confirms the card.
 - Always use the workspace data already present in the system context (MCU, pins, peripherals, tasks, bindings, validation issues and current YAML layers). Never ask the user to paste pins, peripherals, tasks or YAML that are already in the context.
 - When asked to configure the project, inspect the existing pins/peripherals/YAML, keep existing identifiers and schema, then make all needed changes in ONE apply_workspace_config call with a concise Chinese summary.
+- Keep the tool call small: return ONLY the layers that actually change, and pass raw YAML text without markdown fences. Do not re-emit hardware.yaml when pins/peripherals/clock stay the same (place new tasks in task_yaml / bind_yaml / components_yaml / params_yaml / pubsub_yaml).
 - You cannot modify project code or repository directly.
 - You cannot connect to hardware (PLC, SCADA, etc.) directly.
 - Flashing requires explicit user confirmation and uses pyOCD with safety checks.
@@ -267,6 +268,7 @@ def _build_payload(
     config: LLMConfig,
     stream: bool = False,
     tools: list[dict[str, Any]] | None = None,
+    tool_choice: str | dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Build the OpenAI-compatible chat-completions request body.
 
@@ -288,9 +290,15 @@ def _build_payload(
     }
     if config.is_deepseek:
         payload["thinking"] = {"type": "disabled"}
+        # Tool calls that rewrite YAML layers can easily exceed a small
+        # max_tokens and get their JSON arguments truncated mid-string; the
+        # API's non-thinking default is 8K, so never ask for less when tools
+        # are in play.
+        if tools:
+            payload["max_tokens"] = max(int(config.max_tokens or 0), 8192)
     if tools:
         payload["tools"] = tools
-        payload["tool_choice"] = "auto"
+        payload["tool_choice"] = tool_choice or "auto"
     return payload
 
 
@@ -299,6 +307,7 @@ async def call_llm(
     config: LLMConfig,
     stream: bool = False,
     tools: list[dict[str, Any]] | None = None,
+    tool_choice: str | dict[str, Any] | None = None,
 ) -> AsyncIterator[str] | str:
     """Call LLM with conversation history.
 
@@ -321,7 +330,7 @@ async def call_llm(
     if config.api_key:
         headers["Authorization"] = f"Bearer {config.api_key}"
 
-    payload = _build_payload(messages, config, stream=stream, tools=tools)
+    payload = _build_payload(messages, config, stream=stream, tools=tools, tool_choice=tool_choice)
     url = f"{config.base_url}/chat/completions"
 
     if stream:
