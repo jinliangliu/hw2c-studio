@@ -30,7 +30,7 @@ def _collect_all_variables(hw: dict) -> dict[str, str]:
     """
     variables = {}
     bf = hw.get('behavior', {})
-    if not bf:
+    if not isinstance(bf, dict) or not bf:
         return variables
 
     for var in bf.get('variables', []):
@@ -317,17 +317,24 @@ _TEMPLATE_PUBLISH_CONTRACTS = {
 def _collect_transition_event_names(bf: dict) -> set[str]:
     """Event names consumed by state machine transitions (states/regions)."""
     consumed = set()
+    if not isinstance(bf, dict):
+        return consumed
 
     def walk(states):
-        for st in states or []:
+        if not isinstance(states, list):
+            return
+        for st in states:
+            if not isinstance(st, dict):
+                continue
             for tr in st.get('transitions', []) or []:
                 if isinstance(tr, dict) and tr.get('event'):
                     consumed.add(str(tr['event']).strip())
             walk(st.get('states'))
 
-    walk((bf or {}).get('states'))
-    for region in (bf or {}).get('regions', []):
-        walk(region.get('states'))
+    walk(bf.get('states'))
+    for region in bf.get('regions', []) or []:
+        if isinstance(region, dict):
+            walk(region.get('states'))
     return consumed
 
 
@@ -371,9 +378,15 @@ def _extract_publish_targets_from_action(action) -> set[str]:
 def _collect_published_event_names(bf: dict) -> set[str]:
     """Event names produced by publish/publish_async/send_to actions."""
     produced = set()
+    if not isinstance(bf, dict):
+        return produced
 
     def walk(states):
-        for st in states or []:
+        if not isinstance(states, list):
+            return
+        for st in states:
+            if not isinstance(st, dict):
+                continue
             for action in st.get('on_entry', []) or []:
                 produced.update(_extract_publish_targets_from_action(action))
             for action in st.get('on_exit', []) or []:
@@ -384,18 +397,25 @@ def _collect_published_event_names(bf: dict) -> set[str]:
                         produced.update(_extract_publish_targets_from_action(action))
             walk(st.get('states'))
 
-    walk((bf or {}).get('states'))
-    for region in (bf or {}).get('regions', []):
-        walk(region.get('states'))
+    walk(bf.get('states'))
+    for region in bf.get('regions', []) or []:
+        if isinstance(region, dict):
+            walk(region.get('states'))
     return produced
 
 
 def _collect_timer_event_names(bf: dict) -> set[str]:
     """Timer-expiry events produced by start_timer / state.after actions."""
     names = set()
+    if not isinstance(bf, dict):
+        return names
 
     def walk(states, prefix=''):
-        for st in states or []:
+        if not isinstance(states, list):
+            return
+        for st in states:
+            if not isinstance(st, dict):
+                continue
             for action in st.get('on_entry', []) or []:
                 if isinstance(action, str) and action.strip().startswith('start_timer '):
                     names.add(action.strip().split(' ')[1])
@@ -411,15 +431,20 @@ def _collect_timer_event_names(bf: dict) -> set[str]:
                 names.add(f"{prefix}{st.get('name', 'state')}_timeout")
             walk(st.get('states'), prefix)
 
-    walk((bf or {}).get('states'))
-    for region in (bf or {}).get('regions', []):
-        walk(region.get('states'), region.get('name', '') + '_')
+    walk(bf.get('states'))
+    for region in bf.get('regions', []) or []:
+        if isinstance(region, dict):
+            walk(region.get('states'), region.get('name', '') + '_')
     return {f"TIMER_EXPIRED_{n}" for n in names}
 
 
 def _collect_event_producers(hw: dict, bf: dict) -> set[str]:
     """All event names that have a producer in this project."""
     produced = set()
+    if not isinstance(bf, dict):
+        bf = {}
+    if not isinstance(hw, dict):
+        hw = {}
 
     # 1) behavior.events typed contracts (components call event_post_<name>)
     for evt in (bf or {}).get('events', []) or []:
@@ -434,7 +459,9 @@ def _collect_event_producers(hw: dict, bf: dict) -> set[str]:
     # 3) RTC peripheral alarms
     for p in hw.get('peripherals', []) or []:
         if isinstance(p, dict) and p.get('type') == 'Internal_RTC':
-            for alarm in (p.get('extra', {}) or {}).get('alarms', []) or []:
+            extra = p.get('extra')
+            alarms = extra.get('alarms') if isinstance(extra, dict) else None
+            for alarm in alarms or []:
                 if isinstance(alarm, dict) and alarm.get('event'):
                     produced.add(str(alarm['event']).strip())
 
@@ -443,7 +470,8 @@ def _collect_event_producers(hw: dict, bf: dict) -> set[str]:
         isinstance(pin, dict)
         and ('BUTTON' in (pin.get('label') or '').upper()
              or 'BTN' in (pin.get('label') or '').upper())
-        and (pin.get('exti') or {}).get('enable')
+        and isinstance(pin.get('exti'), dict)
+        and pin['exti'].get('enable')
         for pin in hw.get('pins', [])
     )
     if has_btn:

@@ -51,6 +51,7 @@ def validate_config(layers: dict) -> dict:
 
     issues: list[dict] = []
     docs: dict[str, dict] = {}
+    schema_ok: dict[str, bool] = {}
 
     for layer in LAYERS:
         text = layers.get(layer)
@@ -71,18 +72,36 @@ def validate_config(layers: dict) -> dict:
 
         module_name, model_name = _LAYER_MODELS[layer]
         model = _load_model(module_name, model_name)
+        layer_ok = True
         try:
             model.model_validate(doc)
         except PydanticValidationError as exc:
+            layer_ok = False
             for err in exc.errors():
                 loc = ".".join(str(part) for part in err.get("loc", ()))
                 issues.append(_issue(
                     "ERROR", "E_SCHEMA", err.get("msg", "invalid value"), layer, loc,
                 ))
+        schema_ok[layer] = layer_ok
 
-    if "hardware" in docs:
+    def _schema_ok(layer_name: str) -> bool:
+        # A layer omitted from the request is fine; a layer present but failing
+        # its Pydantic model must NOT reach the raw-dict cross-check helpers,
+        # which assume validated shapes (e.g. behavior as mapping, exti dict).
+        return layer_name not in docs or schema_ok.get(layer_name, True)
+
+    if "hardware" in docs and _schema_ok("hardware"):
         from generator.validator import validate_hardware
-        for finding in validate_hardware(docs["hardware"]):
+        try:
+            findings = validate_hardware(docs["hardware"])
+        except Exception as exc:  # noqa: BLE001 - malformed shapes must stay structured
+            findings = []
+            issues.append(_issue(
+                "ERROR", "E_ENGINE",
+                f"hardware cross-check failed: {type(exc).__name__}: {exc}",
+                "hardware",
+            ))
+        for finding in findings:
             issues.append(_issue(
                 finding.get("severity", "ERROR"),
                 "E_CROSS_HARDWARE",
@@ -90,14 +109,28 @@ def validate_config(layers: dict) -> dict:
                 "hardware",
             ))
 
-    if "hardware" in docs and "bind" in docs:
+    cross_ready = (
+        "hardware" in docs
+        and "bind" in docs
+        and all(_schema_ok(name) for name in ("hardware", "bind", "task", "components"))
+    )
+    if cross_ready:
         from generator.validator import validate_bind_cross_refs
-        for finding in validate_bind_cross_refs(
-            docs["hardware"],
-            docs.get("task"),
-            docs["bind"],
-            docs.get("components"),
-        ):
+        try:
+            findings = validate_bind_cross_refs(
+                docs["hardware"],
+                docs.get("task"),
+                docs["bind"],
+                docs.get("components"),
+            )
+        except Exception as exc:  # noqa: BLE001 - malformed shapes must stay structured
+            findings = []
+            issues.append(_issue(
+                "ERROR", "E_ENGINE",
+                f"bind cross-check failed: {type(exc).__name__}: {exc}",
+                "bind",
+            ))
+        for finding in findings:
             issues.append(_issue(
                 finding.get("severity", "ERROR"),
                 "E_CROSS_BIND",
