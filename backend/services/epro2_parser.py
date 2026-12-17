@@ -232,12 +232,18 @@ def _device_from_doc(doc: Dict[str, Any]) -> Dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 def _xform(px: float, py: float, comp: dict) -> Tuple[float, float]:
-    """Apply mirror-X then rotation then translation (EasyEDA instance pose)."""
+    """Apply mirror-X then rotation then translation (EasyEDA instance pose).
+
+    EasyEDA Pro stores schematic rotation as a counter-clockwise angle in the
+    sheet's y-down coordinate system. Verified against rotated asymmetric
+    symbols (crystal X2) landing on their wires and power symbols (GND /
+    +3.3V / VCC) pointing away from the wire they connect to.
+    """
     if comp.get("isMirror"):
         px = -px
     angle = math.radians(float(comp.get("rotation", 0) or 0))
     c, s = math.cos(angle), math.sin(angle)
-    return comp["x"] + px * c - py * s, comp["y"] + px * s + py * c
+    return comp["x"] + px * c + py * s, comp["y"] - px * s + py * c
 
 
 def _point_on_segment(px: float, py: float, seg: Tuple[float, float, float, float]) -> bool:
@@ -317,7 +323,8 @@ def _bake_component(comp: dict, sym: Dict[str, Any]) -> Tuple[List[dict], List[d
             "x": round(tx, 2),
             "y": round(ty, 2),
             "text": txt["text"],
-            "rot": round((base_rot + txt["rot"]) % 360, 2),
+            # SVG rotate() is clockwise-positive, sheet rotation is CCW.
+            "rot": round((-(base_rot + txt["rot"])) % 360, 2),
             "size": txt["size"],
             "anchor": txt["anchor"],
         })

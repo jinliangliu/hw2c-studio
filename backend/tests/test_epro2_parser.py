@@ -240,3 +240,19 @@ def test_parse_route_reports_corrupt_epro2() -> None:
         body = resp.json()
         assert body["status"] == "error"
         assert "EasyEDA project parse failed" in body["warning"]
+
+
+def test_instance_rotation_is_counter_clockwise_in_sheet_coords() -> None:
+    """EasyEDA Pro rotation is CCW in the y-down sheet space (GND / VCC)."""
+    from services.epro2_parser import _xform
+
+    comp = {"x": 100.0, "y": 200.0, "rotation": 90, "isMirror": False}
+    # Local +y (a GND stem hanging down at 0°) turns to +x (right) at 90° CCW.
+    x, y = _xform(0.0, 10.0, comp)
+    assert round(x, 6) == 110.0
+    assert round(y, 6) == 200.0
+    # Rotation 270 turns the same stem to -x (left).
+    comp270 = {"x": 100.0, "y": 200.0, "rotation": 270, "isMirror": False}
+    x, y = _xform(0.0, 10.0, comp270)
+    assert round(x, 6) == 90.0
+    assert round(y, 6) == 200.0
