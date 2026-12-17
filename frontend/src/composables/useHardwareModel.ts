@@ -37,16 +37,24 @@ export interface PinModel {
     active_level?: string | null
     pull?: string | null
     exti?: Record<string, unknown> | null
+    /** Unknown top-level keys kept verbatim so re-dumping never drops fields. */
+    extraKeys?: Record<string, unknown>
 }
 
 export interface PeripheralModel {
     name: string
     type: string
     bus?: string | null
+    /** Original `uart:` key (older layers use `uart` instead of `bus`). */
     uart?: string | null
+    cs_pin?: string | null
+    /** Required by models such as SPI_Flash_Generic (extra_schema). */
+    chip_select_pin?: string | null
     address?: number | null
     extra?: Record<string, unknown>
     features?: string[]
+    /** Unknown top-level keys kept verbatim so re-dumping never drops fields. */
+    extraKeys?: Record<string, unknown>
 }
 
 export interface WakeupSourceModel {
@@ -169,15 +177,30 @@ function modelToYaml(model: HardwareModel): string {
         if (p.active_level) o.active_level = p.active_level
         if (p.pull) o.pull = p.pull
         if (p.exti && Object.keys(p.exti).length) o.exti = p.exti
+        if (p.extraKeys) {
+            for (const [k, v] of Object.entries(p.extraKeys)) {
+                if (!(k in o)) o[k] = v
+            }
+        }
         return o
     })
     if (model.peripherals.length > 0) {
         doc.peripherals = model.peripherals.map(p => {
             const o: Record<string, unknown> = { name: p.name, type: p.type }
-            if (p.bus) o.bus = p.bus
+            // `bus` aliases `uart` in the model for UI display; write back only
+            // the key(s) that were actually present so they don't diverge.
+            if (p.bus && p.bus !== p.uart) o.bus = p.bus
+            if (p.uart) o.uart = p.uart
+            if (p.cs_pin) o.cs_pin = p.cs_pin
+            if (p.chip_select_pin) o.chip_select_pin = p.chip_select_pin
             if (p.address != null) o.address = p.address
             if (p.extra && Object.keys(p.extra).length) o.extra = p.extra
             if (p.features && p.features.length) o.features = p.features
+            if (p.extraKeys) {
+                for (const [k, v] of Object.entries(p.extraKeys)) {
+                    if (!(k in o)) o[k] = v
+                }
+            }
             return o
         })
     }
@@ -238,25 +261,38 @@ export function yamlToModel(text: string): HardwareModel {
         }
 
         const rawPins = Array.isArray(doc.pins) ? doc.pins : []
-        model.pins = rawPins.map((p: any) => ({
-            id: String(p.id ?? ''),
-            function: String(p.function ?? ''),
-            label: String(p.label ?? ''),
-            af: typeof p.af === 'number' ? p.af : undefined,
-            active_level: p.active_level ?? null,
-            pull: p.pull ?? null,
-            exti: p.exti ?? null,
-        }))
+        model.pins = rawPins.map((p: any) => {
+            const { id, function: fn, label, af, active_level, pull, exti, ...rest } = p
+            return {
+                id: String(id ?? ''),
+                function: String(fn ?? ''),
+                label: String(label ?? ''),
+                af: typeof af === 'number' ? af : undefined,
+                active_level: active_level ?? null,
+                pull: pull ?? null,
+                exti: exti ?? null,
+                extraKeys: Object.keys(rest).length ? rest : undefined,
+            }
+        })
 
         const rawPeris = Array.isArray(doc.peripherals) ? doc.peripherals : []
-        model.peripherals = rawPeris.map((p: any) => ({
-            name: String(p.name ?? ''),
-            type: String(p.type ?? ''),
-            bus: p.bus ?? p.uart ?? null,
-            address: p.address ?? null,
-            extra: p.extra ?? undefined,
-            features: Array.isArray(p.features) ? p.features : undefined,
-        }))
+        model.peripherals = rawPeris.map((p: any) => {
+            const {
+                name, type, bus, uart, cs_pin, chip_select_pin, address, extra, features, ...rest
+            } = p
+            return {
+                name: String(name ?? ''),
+                type: String(type ?? ''),
+                bus: bus ?? uart ?? null,
+                uart: uart ?? null,
+                cs_pin: cs_pin ?? null,
+                chip_select_pin: chip_select_pin ?? null,
+                address: address ?? null,
+                extra: extra ?? undefined,
+                features: Array.isArray(features) ? features : undefined,
+                extraKeys: Object.keys(rest).length ? rest : undefined,
+            }
+        })
 
         model.sleep = doc.sleep ? {
             enabled: Boolean((doc.sleep as any).enabled ?? false),
@@ -373,7 +409,10 @@ export function useHardwareModel(yamlRef: Ref<string>) {
 
     function writePeripheral(index: number, field: keyof PeripheralModel, value: unknown) {
         if (index < 0 || index >= model.peripherals.length) return
-        ;(model.peripherals[index] as any)[field] = value
+        const peri = model.peripherals[index] as any
+        peri[field] = value
+        // Keep the legacy `uart:` key in sync when the UI edits `bus`.
+        if (field === 'bus' && peri.uart) peri.uart = value
         flushToYaml()
     }
 
