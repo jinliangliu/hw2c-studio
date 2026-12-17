@@ -150,13 +150,12 @@ def _valid_args() -> str:
 def test_chat_retries_truncated_tool_call_with_forced_tool(monkeypatch) -> None:
     from fastapi.testclient import TestClient
     from app import app
-    from routes import assistant as assistant_route
-
+    
     # Cut the JSON mid-string, as a max_tokens-truncated tool call would be.
     truncated = _valid_args()[:40]
     good = _tool_call_payload(_valid_args(), content="我根据现有引脚准备了番茄时钟配置。")
     fake, calls = _fake_call_sequence([_tool_call_payload(truncated, "设计说明"), good])
-    monkeypatch.setattr(assistant_route, "call_llm", fake)
+    monkeypatch.setattr("services.luigi_agent.call_llm", fake)
 
     with TestClient(app) as client:
         resp = client.post("/api/assistant/chat", json={
@@ -182,13 +181,12 @@ def test_chat_retries_truncated_tool_call_with_forced_tool(monkeypatch) -> None:
 def test_chat_forces_tool_call_when_reply_only_announces_card(monkeypatch) -> None:
     from fastapi.testclient import TestClient
     from app import app
-    from routes import assistant as assistant_route
-
+    
     fake, calls = _fake_call_sequence([
         "好的，下面是配置改动，会弹出确认卡：",
         _tool_call_payload(_valid_args()),
     ])
-    monkeypatch.setattr(assistant_route, "call_llm", fake)
+    monkeypatch.setattr("services.luigi_agent.call_llm", fake)
 
     with TestClient(app) as client:
         resp = client.post("/api/assistant/chat", json={
@@ -199,3 +197,196 @@ def test_chat_forces_tool_call_when_reply_only_announces_card(monkeypatch) -> No
     assert body["proposal"]["action"] == "apply_config"
     assert len(calls) == 2
     assert calls[1]["tool_choice"]["function"]["name"] == "apply_workspace_config"
+
+
+# ---------------------------------------------------------------------------
+# Engine self-check: run_validation, preflight repair loop, run_build
+# ---------------------------------------------------------------------------
+
+def test_agent_tools_include_validation_and_build() -> None:
+    names = {t["function"]["name"] for t in TOOL_DEFINITIONS}
+    assert {"run_validation", "run_build"} <= names
+
+
+def test_run_validation_tool_reports_engine_issues() -> None:
+    from services.luigi_agent import run_validation_tool
+
+    base = {"task": "app_tasks:/n  - name: a\n".replace("\\n", "\n")}
+    bad = "app_tasks: bad\n".replace("\\n", "\n")
+    res = run_validation_tool(base, {"task_yaml": bad})
+    assert res["ok"] is False
+    assert any(i["code"] == "E_SCHEMA" and i["layer"] == "task" for i in res["issues"])
+    assert res["overridden_layers"] == ["task"]
+
+    ok = run_validation_tool({"task": "app_tasks: []\n".replace("\\n", "\n")}, {})
+    assert ok["ok"] is True and ok["issues"] == []
+
+    empty = run_validation_tool({}, {})
+    assert empty["ok"] is False and empty["issues"][0]["code"] == "E_NO_LAYERS"
+
+
+def test_preflight_blocks_changed_layer_errors_and_ignores_preexisting() -> None:
+    from services.luigi_agent import _preflight_apply_config
+
+    base = {
+        "hardware": "mcu: {part: BAD}\n",
+        "task": "app_tasks: []\n",
+    }
+    state = {"baseline_issues": None}
+    blocking, notes = _preflight_apply_config({"task": "app_tasks: []\n"}, base, state)
+    assert blocking == []
+    assert any("既有错误" in n for n in notes)
+
+    blocking, _ = _preflight_apply_config({"task": "app_tasks: bad\n"}, base, state)
+    assert blocking and any(i["layer"] == "task" and i["code"] == "E_SCHEMA" for i in blocking)
+
+
+def test_chat_runs_run_validation_tool_then_proposes(monkeypatch) -> None:
+    from fastapi.testclient import TestClient
+    from app import app
+
+    validation_call = {
+        "content": "",
+        "tool_calls": [{
+            "id": "call_v",
+            "type": "function",
+            "function": {
+                "name": "run_validation",
+                "arguments": json.dumps({"task_yaml": "app_tasks: []\n"}, ensure_ascii=False),
+            },
+        }],
+    }
+    valid_apply = _tool_call_payload(
+        json.dumps({"summary": "清空任务", "task_yaml": "app_tasks: []\n"}, ensure_ascii=False),
+        content="我先用引擎校验，再提交配置。",
+    )
+    fake, calls = _fake_call_sequence([validation_call, valid_apply])
+    monkeypatch.setattr("services.luigi_agent.call_llm", fake)
+
+    with TestClient(app) as client:
+        resp = client.post("/api/assistant/chat", json={
+            "message": "把任务清空",
+            "workspace": {"has_yaml": True, "yaml_layers": {"task": "app_tasks: []\n"}},
+            "llm_config": {"provider": "deepseek", "api_key": "test"},
+        })
+    body = resp.json()
+    assert body["proposal"]["action"] == "apply_config"
+    assert body["proposal"]["params"]["engine_checked"] is True
+    assert len(calls) == 2
+    tool_msgs = [m for m in calls[1]["messages"] if m.get("role") == "tool"]
+    assert tool_msgs
+    assert '"ok": true' in tool_msgs[0]["content"]
+
+
+def test_chat_auto_repairs_config_rejected_by_engine(monkeypatch) -> None:
+    from fastapi.testclient import TestClient
+    from app import app
+
+    bad = _tool_call_payload(
+        json.dumps({"summary": "改任务", "task_yaml": "app_tasks: bad\n"}, ensure_ascii=False),
+        content="我改了任务。",
+    )
+    good = _tool_call_payload(
+        json.dumps({"summary": "改任务", "task_yaml": "app_tasks: []\n"}, ensure_ascii=False),
+        content="已根据引擎校验修正。",
+    )
+    fake, calls = _fake_call_sequence([bad, good])
+    monkeypatch.setattr("services.luigi_agent.call_llm", fake)
+
+    with TestClient(app) as client:
+        resp = client.post("/api/assistant/chat", json={
+            "message": "改任务配置",
+            "workspace": {"has_yaml": True, "yaml_layers": {"task": "app_tasks: []\n"}},
+            "llm_config": {"provider": "deepseek", "api_key": "test"},
+        })
+    body = resp.json()
+    assert body["proposal"]["action"] == "apply_config"
+    assert body["proposal"]["params"]["layers"]["task"] == "app_tasks: []\n"
+    assert len(calls) == 2
+    assert calls[1]["tool_choice"] == {
+        "type": "function", "function": {"name": "apply_workspace_config"},
+    }
+    tool_msgs = [m for m in calls[1]["messages"] if m.get("role") == "tool"]
+    assert tool_msgs and "engine rejected" in tool_msgs[0]["content"]
+
+
+def test_chat_gives_up_after_repair_budget_without_card(monkeypatch) -> None:
+    from fastapi.testclient import TestClient
+    from app import app
+
+    bad = _tool_call_payload(
+        json.dumps({"summary": "改任务", "task_yaml": "app_tasks: bad\n"}, ensure_ascii=False),
+        content="我改了任务。",
+    )
+    fake, calls = _fake_call_sequence([bad, bad, bad, bad])
+    monkeypatch.setattr("services.luigi_agent.call_llm", fake)
+
+    with TestClient(app) as client:
+        resp = client.post("/api/assistant/chat", json={
+            "message": "改任务配置",
+            "workspace": {"has_yaml": True, "yaml_layers": {"task": "app_tasks: []\n"}},
+            "llm_config": {"provider": "deepseek", "api_key": "test"},
+        })
+    body = resp.json()
+    assert body["mode"] == "llm"
+    assert body["proposal"] is None
+    assert "仍存在这些错误" in body["reply"]
+    assert len(calls) == 3  # initial + _REPAIR_BUDGET (2)
+
+
+def test_chat_run_build_tool_budget(monkeypatch) -> None:
+    from fastapi.testclient import TestClient
+    from app import app
+    from services import generate_service
+    from services import luigi_agent
+
+    submitted = []
+    monkeypatch.setattr(generate_service, "submit_build", lambda layers, project_name="firmware": (
+        submitted.append((layers, project_name)) or {"request_id": "abc123def456", "status": "queued"}
+    ))
+    monkeypatch.setattr(generate_service, "get_status", lambda rid: {
+        "request_id": rid, "status": "succeeded", "compile_check": "passed",
+        "issues": [], "warnings": [],
+    })
+    async def no_sleep(_seconds):
+        return None
+    monkeypatch.setattr(luigi_agent.asyncio, "sleep", no_sleep)
+
+    build_call = {
+        "content": "",
+        "tool_calls": [{
+            "id": "call_b",
+            "type": "function",
+            "function": {"name": "run_build", "arguments": "{}"},
+        }],
+    }
+    build_call2 = {
+        "content": "",
+        "tool_calls": [{
+            "id": "call_b2",
+            "type": "function",
+            "function": {"name": "run_build", "arguments": "{}"},
+        }],
+    }
+    fake, calls = _fake_call_sequence([build_call, build_call2, "构建通过。"])
+    monkeypatch.setattr("services.luigi_agent.call_llm", fake)
+
+    with TestClient(app) as client:
+        resp = client.post("/api/assistant/chat", json={
+            "message": "帮我验证一下编译能不能过",
+            "workspace": {
+                "has_yaml": True,
+                "yaml_layers": {"hardware": "mcu:/n  part: STM32G0B1RET6\n"},
+            },
+            "llm_config": {"provider": "deepseek", "api_key": "test"},
+        })
+    body = resp.json()
+    assert body["mode"] == "llm"
+    assert body["proposal"] is None
+    assert body["reply"] == "构建通过。"
+    assert len(submitted) == 1
+    tool_outputs = [
+        m["content"] for m in calls[2]["messages"] if m.get("role") == "tool"
+    ]
+    assert any('"compile_check": "passed"' in t for t in tool_outputs)
+    assert any("budget exhausted" in t for t in tool_outputs)

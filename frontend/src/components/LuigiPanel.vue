@@ -21,6 +21,14 @@ interface ProposalParams {
     layers?: Record<string, string>
     layers_text?: string
     notes?: string
+    /** True when the backend preflighted the layers with the hw2c engine. */
+    engine_checked?: boolean
+}
+
+/** Result of applying an apply_config card; snapshotId enables undo. */
+interface ApplyConfigResult {
+    note: string
+    snapshotId?: string
 }
 
 interface Proposal {
@@ -40,6 +48,9 @@ interface ChatMessage {
     /** Confirmation card state: null = pending, 'confirmed' | 'cancelled' | 'done' */
     cardState?: 'pending' | 'confirmed' | 'cancelled' | 'done' | 'error'
     cardNote?: string
+    /** Undo snapshot token returned by onApplyConfig (apply_config cards). */
+    undoId?: string
+    undone?: boolean
     noticeLevel?: 'err' | 'ok' | 'info'
     at?: string
     /** Consecutive identical notice counter (merge duplicates instead of stacking). */
@@ -79,7 +90,11 @@ const props = defineProps<{
     /** Executed after the user confirms an import_url proposal; returns a result note. */
     onImportUrl?: (url: string) => Promise<string | void> | string | void
     /** Executed after the user confirms an apply_config proposal; applies YAML layers. */
-    onApplyConfig?: (layers: Record<string, string>) => Promise<string | void> | string | void
+    onApplyConfig?: (
+        layers: Record<string, string>,
+    ) => Promise<string | ApplyConfigResult | void> | string | ApplyConfigResult | void
+    /** Executed when the user clicks "撤销本次配置" on an applied card. */
+    onUndoConfig?: (snapshotId: string) => Promise<string | void> | string | void
 }>()
 
 // ---- State ----
@@ -415,11 +430,29 @@ async function send() {
                 temperature: llmConfig.value.temperature,
                 max_tokens: llmConfig.value.max_tokens,
             }
-            // Include conversation history (last 10 messages)
+            // Include conversation history (last turns, excluding the current
+            // user message which is sent as `message`). Card outcomes are folded
+            // into the assistant content so Luigi can see why an action failed.
             const history = messages.value
                 .filter(m => m.role === 'user' || m.role === 'assistant')
+                .slice(0, -1)
                 .slice(-10)
-                .map(m => ({ role: m.role, content: m.text }))
+                .map(m => {
+                    let content = m.text
+                    if (m.role === 'assistant' && m.proposal) {
+                        const label = m.proposal.label
+                        if (m.cardState === 'done') {
+                            content = `${content} [已确认执行：${label}] ${m.cardNote || '执行完成'}`
+                        } else if (m.cardState === 'error') {
+                            content = `${content} [已确认但执行失败：${label}] ${m.cardNote || '执行失败'}`
+                        } else if (m.cardState === 'cancelled') {
+                            content = `${content} [用户已取消：${label}]`
+                        } else if (m.cardState === 'pending') {
+                            content = `${content} [待用户确认的提案：${label}] ${m.proposal.summary}`
+                        }
+                    }
+                    return { role: m.role, content }
+                })
             requestBody.conversation_history = history
         }
 
@@ -537,8 +570,15 @@ async function resolveProposal(msg: ChatMessage, action: 'confirm' | 'cancel') {
             const layers = msg.proposal.params?.layers || {}
             if (!Object.keys(layers).length) throw new Error('没有可应用的配置层')
             if (!props.onApplyConfig) throw new Error('配置应用功能未配置')
-            const note = await props.onApplyConfig(layers)
-            msg.cardNote = typeof note === 'string' && note ? note : '配置已应用到工作区。'
+            const result = await props.onApplyConfig(layers)
+            if (typeof result === 'string') {
+                msg.cardNote = result || '配置已应用到工作区。'
+            } else if (result && typeof result === 'object') {
+                msg.cardNote = result.note || '配置已应用到工作区。'
+                if (result.snapshotId) msg.undoId = result.snapshotId
+            } else {
+                msg.cardNote = '配置已应用到工作区。'
+            }
         }
         msg.cardState = 'done'
     } catch (e: unknown) {
@@ -546,6 +586,21 @@ async function resolveProposal(msg: ChatMessage, action: 'confirm' | 'cancel') {
         msg.cardState = 'error'
         msg.cardNote = `执行失败：${text}`
         addNotice(`动作执行失败：${text}`, 'err')
+    }
+}
+
+/** Undo a previously applied configuration snapshot from its confirmation card. */
+async function undoFromCard(msg: ChatMessage) {
+    if (!msg.undoId || !props.onUndoConfig) return
+    try {
+        const note = await props.onUndoConfig(msg.undoId)
+        msg.undone = true
+        msg.cardNote = typeof note === 'string' && note ? note : '已撤销本次配置。'
+        addNotice('已撤销本次配置，工作区已恢复', 'ok')
+    } catch (e: unknown) {
+        const text = e instanceof Error ? e.message : String(e)
+        msg.cardNote = `撤销失败：${text}`
+        addNotice(`撤销失败：${text}`, 'err')
     }
 }
 
@@ -912,10 +967,17 @@ defineExpose({ open: openPanel, close: closePanel })
                             </div>
                         </template>
                         <div v-else class="c-result">
-                            <span v-if="msg.cardState === 'cancelled'" class="state-tag cancelled">已取消</span>
+                            <span v-if="msg.undone" class="state-tag cancelled">已撤销</span>
+                            <span v-else-if="msg.cardState === 'cancelled'" class="state-tag cancelled">已取消</span>
                             <span v-else-if="msg.cardState === 'done'" class="state-tag done">已执行</span>
                             <span v-else-if="msg.cardState === 'error'" class="state-tag error">执行失败</span>
                             <span v-if="msg.cardNote" class="c-note">{{ msg.cardNote }}</span>
+                            <button
+                                v-if="msg.proposal.action === 'apply_config' && msg.undoId && msg.cardState === 'done' && !msg.undone"
+                                class="btn-cancel undo-btn"
+                                type="button"
+                                @click="undoFromCard(msg)"
+                            >撤销本次配置</button>
                         </div>
                     </div>
                 </template>
@@ -1386,6 +1448,7 @@ defineExpose({ open: openPanel, close: closePanel })
 .state-tag.done { background: rgba(16, 185, 129, .15); color: var(--green); }
 .state-tag.error { background: rgba(239, 68, 68, .15); color: var(--red); }
 .c-note { font-size: 11.5px; color: var(--text-dim); }
+.undo-btn { height: 22px; padding: 0 8px; font-size: 11px; }
 
 /* ---- Composer: one card, input + buttons share one border ---- */
 .luigi-foot {

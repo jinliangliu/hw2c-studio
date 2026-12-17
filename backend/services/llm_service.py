@@ -23,11 +23,14 @@ Your capabilities:
 2. Diagnose constraint conflicts and warnings
 3. Propose actions: generate firmware, download YAML, compile, flash firmware, import a project from a URL
 4. Propose workspace configuration edits with the apply_workspace_config tool (e.g. "configure this board as a Pomodoro clock")
-5. Help users understand hw2c concepts and workflows
+5. Self-check with tools before proposing: run_validation validates YAML layers against the hw2c engine schemas/cross-refs and returns structured issues; run_build runs generate + ARM compile (slow, once per turn)
+6. Help users understand hw2c concepts and workflows
 
 Important constraints:
-- You can only propose actions, never execute them directly. The frontend shows confirmation cards.
+- You can only propose actions, never execute them directly (server-side read-only tools run_validation / run_build execute during this turn and return their result to you). The frontend shows confirmation cards for proposals.
 - Workspace edits are proposed with the apply_workspace_config tool: supply the COMPLETE new YAML text for every layer you change (task_yaml, bind_yaml, hardware_yaml, components_yaml, params_yaml, pubsub_yaml); unchanged layers must be omitted. The frontend applies them only after the user confirms the card.
+- Before submitting apply_workspace_config, call run_validation with the same layer overrides (or rely on the automatic preflight); if it reports ERROR/CRITICAL issues, fix them and resubmit in the same turn. Keep going until validation passes or you explain why it cannot.
+- Use run_build only when schema validation passes but you need generator/compile-level verification; it takes seconds to a minute and is limited to once per turn.
 - Always use the workspace data already present in the system context (MCU, pins, peripherals, tasks, bindings, validation issues and current YAML layers). Never ask the user to paste pins, peripherals, tasks or YAML that are already in the context.
 - When asked to configure the project, inspect the existing pins/peripherals/YAML, keep existing identifiers and schema, then make all needed changes in ONE apply_workspace_config call with a concise Chinese summary.
 - Keep the tool call small: return ONLY the layers that actually change, and pass raw YAML text without markdown fences. Do not re-emit hardware.yaml when pins/peripherals/clock stay the same (place new tasks in task_yaml / bind_yaml / components_yaml / params_yaml / pubsub_yaml).
@@ -35,7 +38,7 @@ Important constraints:
 - You cannot connect to hardware (PLC, SCADA, etc.) directly.
 - Flashing requires explicit user confirmation and uses pyOCD with safety checks.
 
-When users ask for configuration, propose the edit via apply_workspace_config. When users ask about firmware generation, compilation, or flashing, propose that action and explain what will happen. Always reply in the user's language and keep it concise."""
+When users ask for configuration, self-check and propose the edit via apply_workspace_config. When users ask about firmware generation, compilation, or flashing, propose that action and explain what will happen. Always reply in the user's language and keep it concise."""
 
 
 # Tool definitions for function calling
@@ -165,6 +168,55 @@ TOOL_DEFINITIONS = [
                     }
                 },
                 "required": ["summary"]
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "run_validation",
+            "description": (
+                "Run the hw2c engine schema/cross-ref validation on the current workspace YAML or on "
+                "proposed layer overrides. Returns {ok, issues:[{severity,code,message,layer,path}]}. "
+                "Call this BEFORE apply_workspace_config whenever you change pins, peripherals, tasks, "
+                "bindings, components or params; fix every ERROR/CRITICAL issue and resubmit. Omitting "
+                "a layer argument uses the workspace's current text for that layer."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "task_yaml": {"type": "string", "description": "Override task.yaml to validate. Omit to use current."},
+                    "bind_yaml": {"type": "string", "description": "Override bind.yaml to validate. Omit to use current."},
+                    "hardware_yaml": {"type": "string", "description": "Override hardware.yaml to validate. Omit to use current."},
+                    "components_yaml": {"type": "string", "description": "Override components.yaml to validate. Omit to use current."},
+                    "params_yaml": {"type": "string", "description": "Override params.yaml to validate. Omit to use current."},
+                    "pubsub_yaml": {"type": "string", "description": "Override pubsub.yaml to validate. Omit to use current."}
+                },
+                "required": []
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "run_build",
+            "description": (
+                "Run a full hw2c generate + ARM compile (no flashing) on the current workspace YAML or "
+                "on proposed layer overrides, and return {ok, status, compile_check, issues}. Slow "
+                "(seconds to ~1 minute) and limited to once per turn. Use only after run_validation "
+                "passes, when generator or compile-level errors must be checked."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "task_yaml": {"type": "string", "description": "Override task.yaml to build. Omit to use current."},
+                    "bind_yaml": {"type": "string", "description": "Override bind.yaml to build. Omit to use current."},
+                    "hardware_yaml": {"type": "string", "description": "Override hardware.yaml to build. Omit to use current."},
+                    "components_yaml": {"type": "string", "description": "Override components.yaml to build. Omit to use current."},
+                    "params_yaml": {"type": "string", "description": "Override params.yaml to build. Omit to use current."},
+                    "pubsub_yaml": {"type": "string", "description": "Override pubsub.yaml to build. Omit to use current."}
+                },
+                "required": []
             }
         }
     }

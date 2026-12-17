@@ -386,9 +386,8 @@ def test_proposal_from_tool_mapping() -> None:
 def test_llm_tool_call_produces_proposal(monkeypatch) -> None:
     from fastapi.testclient import TestClient
     from app import app
-    from routes import assistant as assistant_routes
-
-    async def fake_call_llm(messages, config, stream=False, tools=None):
+    
+    async def fake_call_llm(messages, config, stream=False, tools=None, tool_choice=None):
         return {
             "tool_calls": [{
                 "function": {
@@ -399,7 +398,7 @@ def test_llm_tool_call_produces_proposal(monkeypatch) -> None:
             "content": "",
         }
 
-    monkeypatch.setattr(assistant_routes, "call_llm", fake_call_llm)
+    monkeypatch.setattr("services.luigi_agent.call_llm", fake_call_llm)
 
     with TestClient(app) as client:
         r = client.post("/api/assistant/chat", json={

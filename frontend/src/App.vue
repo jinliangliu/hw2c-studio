@@ -250,6 +250,9 @@ async function handleParse(netlistFile: File, bomFile?: File) {
         }
         results.value = data
         results.value.clock = data.clock ?? undefined
+        // A newly parsed netlist replaces the workspace; old undo snapshots
+        // would restore layers that no longer match this hardware.
+        configSnapshots.length = 0
         if (data.schematic) {
             activeTab.value = 'schematic'
         } else if (activeTab.value === 'schematic') {
@@ -482,17 +485,70 @@ function luigiWorkspace() {
     }
 }
 
-/** Luigi-proposed edit: apply YAML layers after confirmation and report validation state. */
-async function luigiApplyConfig(layers: Record<string, string>): Promise<string> {
-    const names = Object.keys(layers)
-    if (!names.length) throw new Error('没有可应用的配置层')
-    applyWorkspaceLayers(layers)
-    await nextTick()
+// ---- Configuration snapshots (undo stack for Luigi apply_config edits) ----
+interface ConfigSnapshot {
+    id: string
+    at: string
+    /** Previous text of the layers touched by that edit. */
+    layers: Record<string, string>
+}
+const configSnapshots: ConfigSnapshot[] = []
+let configSnapshotSeq = 0
+
+function captureAffectedLayers(layers: Record<string, string>): Record<string, string> {
+    const prev: Record<string, string> = {}
+    const refs: Record<string, string> = {
+        hardware: hardwareYamlRef.value,
+        task: taskYamlRef.value,
+        components: componentsYamlRef.value,
+        bind: bindYamlRef.value,
+        params: paramsYamlRef.value,
+        pubsub: pubsubYamlRef.value,
+    }
+    for (const name of Object.keys(layers)) {
+        if (name in refs) prev[name] = refs[name]
+    }
+    return prev
+}
+
+function validationNoteSuffix(): string {
     const errors = validationResult.value.issues.filter(i => i.severity === 'error').length
     const warns = validationResult.value.issues.filter(i => i.severity === 'warning').length
+    if (errors) return `；仍有 ${errors} 个校验错误、${warns} 个警告，请检查引脚/绑定。`
+    return `（${warns} 个警告）。`
+}
+
+/** Luigi-proposed edit: apply YAML layers after confirmation and report validation state. */
+async function luigiApplyConfig(
+    layers: Record<string, string>,
+): Promise<{ note: string; snapshotId: string }> {
+    const names = Object.keys(layers)
+    if (!names.length) throw new Error('没有可应用的配置层')
+    const prev = captureAffectedLayers(layers)
+    const snapshotId = `cfg-${++configSnapshotSeq}`
+    configSnapshots.push({ id: snapshotId, at: new Date().toISOString(), layers: prev })
+    if (configSnapshots.length > 10) configSnapshots.shift()
+    applyWorkspaceLayers(layers)
+    await nextTick()
     const applied = names.map(n => `${n}.yaml`).join(' / ')
-    if (errors) return `已应用 ${applied} 并重载模型；仍有 ${errors} 个校验错误、${warns} 个警告，请检查引脚/绑定。`
-    return `已应用 ${applied} 并重载模型（${warns} 个警告）。`
+    return {
+        note: `已应用 ${applied} 并重载模型${validationNoteSuffix()}`,
+        snapshotId,
+    }
+}
+
+/** Undo the most recent luigiApplyConfig edit by its card snapshot id. */
+async function luigiUndoConfig(snapshotId: string): Promise<string> {
+    const idx = configSnapshots.findIndex(s => s.id === snapshotId)
+    if (idx < 0) throw new Error('该配置没有可用的撤销快照（可能已撤销或工作区已重新解析）')
+    if (idx !== configSnapshots.length - 1) {
+        throw new Error('该次配置之后还有新的配置改动，请先撤销更新的配置')
+    }
+    const snap = configSnapshots.pop() as ConfigSnapshot
+    applyWorkspaceLayers(snap.layers)
+    await nextTick()
+    const restored = Object.keys(snap.layers).map(n => `${n}.yaml`).join(' / ')
+    return `已撤销该次配置，恢复 ${restored}${validationNoteSuffix()}`
 }
 
 /** Luigi-proposed action: generate firmware (runs only after user confirms the card). */
@@ -995,6 +1051,7 @@ cd hw2c && pip install -e .</code></pre>
             :on-flash="luigiFlash"
             :on-import-url="luigiImportUrl"
             :on-apply-config="luigiApplyConfig"
+            :on-undo-config="luigiUndoConfig"
         />
     </div>
 </template>
