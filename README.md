@@ -37,7 +37,7 @@ flowchart LR
 
 > **hw2c 引擎源码已内联在本仓库 `hw2c/` 目录**（普通文件快照，不使用 git submodule，也不在此仓库内单独管理 hw2c 历史）。克隆 hw2c-studio 即同时获得引擎，无需另行克隆；启动时自动检测引擎与工具链，缺失时顶栏徽标变红并给出引导。
 >
-> 同步上游 hw2c 更新：`python scripts/sync_hw2c.py`（默认读取同级 `../hw2c`，`--src` 可指定路径），脚本只拷贝运行所需源码与资源（`parser/`、`generator/`、`models/`、`templates/`、`static/`、`tools/`、`tests/`、`examples/`、`docs/` 及元数据），跳过 `output/`、`build/`、缓存与上游 `.git`。引擎查找顺序：`HW2C_ROOT` 环境变量 → 仓库内 `hw2c/` → 同级 `../hw2c`。
+> 同步上游 hw2c 更新：`python scripts/sync_hw2c.py`（默认读取同级 `../hw2c`，`--src` 可指定路径），脚本只拷贝运行所需源码与资源（`parser/`、`generator/`、`models/`、`templates/`、`static/`、`tools/`、`tests/`、`examples/`、`docs/` 及元数据），跳过 `output/`、`build/`、缓存与上游 `.git`，并自动对 `hw2c/docs` 脱敏（本机用户路径、串口设备序列号）。引擎查找顺序：`HW2C_ROOT` 环境变量 → 仓库内 `hw2c/` → 同级 `../hw2c`。后续 hw2c 与 hw2c-studio 的维护统一在本仓库进行。
 
 ## 核心能力
 
