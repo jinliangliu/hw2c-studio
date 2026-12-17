@@ -10,6 +10,7 @@ sys.path.insert(0, str(_HW2C_ROOT))
 
 from fastapi import APIRouter, File, UploadFile
 
+from services.flash_service import safe_message
 from services.parse_service import (
     _extract_connections,
     build_default_component_templates,
@@ -52,14 +53,26 @@ async def parse_netlist(
     bom_text = await _safe_read(bom)
 
     # Run the hw2c pipeline
-    result = run_pipeline(
-        netlist_text=netlist_text,
-        bom_text=bom_text,
-        hw_yaml_text=None,
-    )
+    try:
+        result = run_pipeline(
+            netlist_text=netlist_text,
+            bom_text=bom_text,
+            hw_yaml_text=None,
+        )
+    except Exception as exc:  # noqa: BLE001 - keep the API contract on engine failures
+        return ParseResponse(
+            status="error",
+            warning=safe_message(f"Netlist parse failed: {type(exc).__name__}: {exc}"),
+        )
 
     # Determine which YAML strings to use
     hardware_yaml = result.hardware_yaml or result.yaml
+    if not hardware_yaml:
+        # The engine reports the concrete reason in warnings (e.g. no MCU
+        # recognised); surface it as a hard error instead of an empty "ok".
+        warning = "; ".join(result.warnings) if result.warnings else "Netlist parse failed"
+        return ParseResponse(status="error", warning=safe_message(warning))
+
     task_yaml = result.task_yaml or ""
 
     # Fallback: if pipeline didn't produce task_yaml, split from monolithic

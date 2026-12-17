@@ -41,7 +41,7 @@ def enrich_spi_chip_selects(hw_doc: dict) -> list[str]:
         ptype = str(peri.get("type") or "")
         if not ptype.upper().startswith("SPI"):
             continue
-        if peri.get("cs_pin"):
+        if peri.get("cs_pin") or peri.get("chip_select_pin"):
             continue
         bus = str(peri.get("bus") or "").upper()
         if not bus:

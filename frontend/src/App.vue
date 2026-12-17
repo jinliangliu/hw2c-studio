@@ -242,6 +242,11 @@ async function handleParse(netlistFile: File, bomFile?: File) {
     genError.value = ''
     try {
         const data = await uploadNetlist(netlistFile, bomFile)
+        // Parsing failures come back as status="error" with the reason in
+        // warning; surface them instead of rendering an empty default chip.
+        if (data.status === 'error' || !data.hardware_yaml) {
+            throw new Error(data.warning || '网表解析失败：未获得硬件配置')
+        }
         results.value = data
         results.value.clock = data.clock ?? undefined
 
