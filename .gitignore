@@ -18,3 +18,6 @@ Thumbs.db
 # Machine-specific generated Connector config (see connector/local/install.py)
 connector/local/mcp.json
 plugin_dirs.json
+
+# Deployment runtime state (pid/log)
+backend/.run/

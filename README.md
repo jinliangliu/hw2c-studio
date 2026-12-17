@@ -72,7 +72,7 @@ timeline
 前置：Python 3.10+、Node.js 18+、hw2c 仓库与同级目录布局（或用 `HW2C_ROOT` 指定路径）。
 
 ```bash
-# 后端
+# 后端（开发）
 cd backend && pip install -r requirements.txt
 uvicorn app:app --reload --port 8000
 
@@ -80,6 +80,21 @@ uvicorn app:app --reload --port 8000
 cd frontend && npm install && npm run dev
 # 打开 http://localhost:5173/hw2c-web/（Vite base 为 /hw2c-web/）
 ```
+
+### 后端部署（端口 6000）
+
+```bash
+scripts/deploy_backend.sh start      # 建/复用 backend/.venv、装依赖、后台启动 :6000 并做健康检查
+scripts/deploy_backend.sh status     # 进程 + /api/health
+scripts/deploy_backend.sh restart    # 重启
+scripts/deploy_backend.sh stop       # 停止
+scripts/deploy_backend.sh run        # 前台运行（供 systemd / docker 使用）
+```
+
+- `--port` / `--host` / `--workers`（默认 1：调试会话与 LLM 配置在进程内存，多 worker 会丢状态）；`--reinstall` 强制装依赖
+- 启动前校验 hw2c 引擎目录（`HW2C_ROOT` → 同级 `../hw2c` → `backend/hw2c`），缺失时给出获取方式并退出；`ALLOW_MISSING_ENGINE=1` 可强行启动
+- 运行期文件：`backend/.run/backend.pid`、`backend/.run/backend.log`（已 gitignore）
+- 烧录 / 在线调试仍需 `HW2C_ENABLE_FLASH=1` 显式开启
 
 工作流：上传网表 + BOM → 预览 MCU 与拓扑 → 配置时钟 / 分区 / 任务 / 绑定 → YAML 复核 → 生成固件 ZIP。
 
