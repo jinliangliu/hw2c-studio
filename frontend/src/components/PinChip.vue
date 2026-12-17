@@ -57,6 +57,8 @@ interface PinPad {
     labelY: number
     /** Text anchor for label */
     anchor: 'start' | 'middle' | 'end'
+    /** Rotation (deg) around the label anchor; top/bottom labels are vertical */
+    rotate: number
     /** Pin number position (inside pad, center) */
     numX: number
     numY: number
@@ -72,6 +74,7 @@ const pinPads = computed<PinPad[]>(() =>
 
         let x: number, y: number, w: number, h: number
         let labelX: number, labelY: number, anchor: 'start' | 'middle' | 'end'
+        let rotate = 0
         let numX: number, numY: number
 
         switch (pp.side) {
@@ -80,9 +83,12 @@ const pinPads = computed<PinPad[]>(() =>
                 y = CHIP_Y - inset - len
                 w = half * 2
                 h = len + inset
-                labelX = CHIP_X + idx * seg + seg / 2
-                labelY = CHIP_Y - len - inset - 6
-                anchor = 'middle'
+                // Vertical label reading bottom-to-top; horizontal text would
+                // overlap at 20px pin pitch.
+                labelX = CHIP_X + idx * seg + seg / 2 + 2.5
+                labelY = CHIP_Y - len - inset - 4
+                anchor = 'start'
+                rotate = -90
                 numX = x + w / 2
                 numY = y + h / 2
                 break
@@ -102,9 +108,11 @@ const pinPads = computed<PinPad[]>(() =>
                 y = CHIP_Y + CHIP_W + inset
                 w = half * 2
                 h = len + inset
-                labelX = CHIP_X + (15 - idx) * seg + seg / 2
-                labelY = CHIP_Y + CHIP_W + len + inset + 6
-                anchor = 'middle'
+                // Vertical label reading bottom-to-top, extending downward.
+                labelX = CHIP_X + (15 - idx) * seg + seg / 2 + 2.5
+                labelY = CHIP_Y + CHIP_W + len + inset + 4
+                anchor = 'end'
+                rotate = -90
                 numX = x + w / 2
                 numY = y + h / 2
                 break
@@ -122,7 +130,7 @@ const pinPads = computed<PinPad[]>(() =>
         }
 
         const assigned = pinLookup.value.get(pp.id)
-        return { pp, assigned, x: x!, y: y!, w: w!, h: h!, labelX: labelX!, labelY: labelY!, anchor: anchor!, numX: numX!, numY: numY! }
+        return { pp, assigned, x: x!, y: y!, w: w!, h: h!, labelX: labelX!, labelY: labelY!, anchor: anchor!, rotate, numX: numX!, numY: numY! }
     })
 )
 
@@ -306,6 +314,7 @@ const stats = computed(() => {
                         :x="pad.labelX"
                         :y="pad.labelY"
                         :text-anchor="pad.anchor"
+                        :transform="pad.rotate ? `rotate(${pad.rotate} ${pad.labelX} ${pad.labelY})` : undefined"
                         :fill="padFill(pad)"
                         font-size="8"
                         font-weight="600"
