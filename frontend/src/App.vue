@@ -674,8 +674,24 @@ async function luigiFlash() {
                 <span class="engine-dot"></span>
                 {{ engineHealth.ok ? 'Engine Ready' : 'Engine Missing' }}
             </span>
+            <!-- Primary action: generate firmware -->
+            <button
+                class="header-gen-btn"
+                :disabled="generating || !hardwareYamlRef"
+                @click="handleGenerate"
+                title="Generate Firmware (Ctrl+G)"
+            >
+                <span v-if="generating" class="spinner"></span>
+                {{ generating ? 'Generating...' : 'Generate' }}
+            </button>
             <span class="shortcuts-hint">Ctrl+S YAML &middot; Ctrl+G Generate</span>
         </header>
+
+        <!-- Generation error toast (visible from any tab) -->
+        <div v-if="genError" class="gen-error gen-error-toast" role="alert">
+            <span class="gen-error-text">{{ genError }}</span>
+            <button class="gen-error-close" type="button" title="关闭" @click="genError = ''">&times;</button>
+        </div>
 
         <!-- Marketplace panel -->
         <div v-if="showMarketplace" class="marketplace-overlay" @click.self="toggleMarketplace">
@@ -983,30 +999,12 @@ cd hw2c && pip install -e .</code></pre>
 
                 <!-- Tab: YAML -->
                 <div v-show="activeTab === 'yaml'" class="tab-content tab-yaml">
-                    <div class="gen-bar">
-                        <button
-                            class="btn btn-primary btn-gen"
-                            :disabled="generating || !hardwareYamlRef"
-                            @click="handleGenerate"
-                        >
-                            <span v-if="generating" class="spinner"></span>
-                            {{ generating ? 'Generating...' : 'Generate Firmware' }}
-                        </button>
-                        <button
-                            class="btn btn-icon"
-                            :disabled="!hardwareYamlRef"
-                            @click="downloadYaml"
-                            title="Download YAML (Ctrl+S)"
-                        >
-                            YAML
-                        </button>
-                    </div>
-                    <div v-if="genError" class="gen-error">{{ genError }}</div>
-
                     <!-- Directory + single-editor YAML workspace -->
                     <YamlWorkspace
                         :layers="yamlLayers"
+                        :can-download="!!hardwareYamlRef"
                         @update:layer="updateYamlLayer"
+                        @download-yaml="downloadYaml"
                     />
                 </div>
             </section>
@@ -1417,31 +1415,62 @@ cd hw2c && pip install -e .</code></pre>
     overflow: hidden;
 }
 
-.gen-bar { display: flex; gap: 0.4rem; margin-bottom: 0.5rem; }
-.btn-gen { flex: 1; text-align: center; justify-content: center; font-weight: 600; }
-.btn-icon {
-    padding: 0.5rem 0.75rem;
-    border: 1px solid var(--border);
-    border-radius: var(--radius);
-    background: var(--bg-input);
-    color: var(--text-dim);
-    cursor: pointer;
-    font-size: 0.75rem;
-    font-weight: 600;
-    transition: all 0.15s;
-}
-.btn-icon:hover {
-    background: var(--accent-hover);
-    border-color: var(--accent);
+/* Header primary action: Generate */
+.header-gen-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.35rem;
+    padding: 0.32rem 0.85rem;
+    border: 1px solid var(--accent);
+    border-radius: 6px;
+    background: var(--accent);
     color: #fff;
+    font-size: 0.78rem;
+    font-weight: 600;
+    cursor: pointer;
+    transition: background 0.15s, opacity 0.15s;
 }
-.btn-icon:disabled { opacity: 0.4; cursor: default; }
+.header-gen-btn:hover:not(:disabled) { background: var(--accent-hover); }
+.header-gen-btn:disabled { opacity: 0.45; cursor: not-allowed; }
+.header-gen-btn .spinner {
+    width: 12px;
+    height: 12px;
+    border-width: 2px;
+}
 
 .gen-error {
-    color: var(--red); font-size: 0.75rem; padding: 0.5rem;
-    background: rgba(239,68,68,0.1); border: 1px solid var(--red); border-radius: var(--radius);
-    margin-bottom: 0.5rem;
+    color: var(--red); font-size: 0.75rem;
+    background: rgba(26, 31, 46, 0.96);
+    border: 1px solid var(--red); border-radius: var(--radius);
 }
+.gen-error-toast {
+    position: fixed;
+    top: 58px;
+    right: 1rem;
+    z-index: 1300;
+    max-width: 460px;
+    display: flex;
+    align-items: flex-start;
+    gap: 0.5rem;
+    padding: 0.55rem 0.75rem;
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.4);
+}
+.gen-error-text {
+    flex: 1;
+    line-height: 1.45;
+    word-break: break-word;
+}
+.gen-error-close {
+    border: none;
+    background: none;
+    color: inherit;
+    font-size: 1rem;
+    line-height: 1;
+    padding: 0 2px;
+    cursor: pointer;
+    opacity: 0.75;
+}
+.gen-error-close:hover { opacity: 1; }
 
 /* Six-pane YAML layout */
 .yaml-multi-pane {

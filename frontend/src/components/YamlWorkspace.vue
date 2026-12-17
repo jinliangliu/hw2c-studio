@@ -29,10 +29,12 @@ const LAYERS: LayerMeta[] = [
 
 const props = defineProps<{
     layers: Record<YamlLayer, string>
+    canDownload?: boolean
 }>()
 
 const emit = defineEmits<{
     (e: 'update:layer', layer: YamlLayer, value: string): void
+    (e: 'download-yaml'): void
 }>()
 
 interface OutlineEntry {
@@ -167,6 +169,13 @@ function onEditorUpdate(key: YamlLayer, value: string) {
                 <span class="yaml-active-file">{{ activeMeta.file }}</span>
                 <span class="yaml-active-hint">{{ activeMeta.hint }}</span>
                 <span class="yaml-active-stats">{{ outlines[active].length }} 项 · {{ lineCounts[active] }} 行</span>
+                <button
+                    v-if="canDownload"
+                    type="button"
+                    class="yaml-download-btn"
+                    title="下载 hardware.yaml (Ctrl+S)"
+                    @click="emit('download-yaml')"
+                >下载 YAML</button>
             </div>
             <div class="yaml-editors">
                 <div
@@ -374,6 +383,24 @@ function onEditorUpdate(key: YamlLayer, value: string) {
 .yaml-active-stats {
     white-space: nowrap;
     opacity: 0.8;
+}
+.yaml-download-btn {
+    padding: 2px 8px;
+    border: 1px solid var(--border);
+    border-radius: 4px;
+    background: var(--bg-card);
+    color: var(--text-dim);
+    font-size: 0.65rem;
+    font-weight: 600;
+    line-height: 1.4;
+    cursor: pointer;
+    white-space: nowrap;
+    transition: background 0.15s, color 0.15s, border-color 0.15s;
+}
+.yaml-download-btn:hover {
+    background: var(--accent);
+    border-color: var(--accent);
+    color: #fff;
 }
 
 .yaml-editors {
