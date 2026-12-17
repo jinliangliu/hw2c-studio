@@ -79,6 +79,8 @@ uvicorn app:app --reload --port 8000
 # 前端
 cd frontend && npm install && npm run dev
 # 打开 http://localhost:5173/hw2c-web/（Vite base 为 /hw2c-web/）
+# /api 代理默认指向 http://127.0.0.1:6000（部署脚本端口），
+# 后端在其它端口时：VITE_API_PROXY_TARGET=http://127.0.0.1:6001 npm run dev
 ```
 
 ### 后端部署（端口 6000）
