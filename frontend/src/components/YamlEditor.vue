@@ -78,6 +78,21 @@ onBeforeUnmount(() => {
     editorView?.destroy()
     editorView = null
 })
+
+/** Scroll to a 1-based line and place the caret there (used by the outline). */
+function goToLine(line: number) {
+    if (!editorView) return
+    const doc = editorView.state.doc
+    const target = Math.min(Math.max(1, Math.floor(line)), doc.lines)
+    const info = doc.line(target)
+    editorView.dispatch({
+        selection: { anchor: info.from },
+        effects: EditorView.scrollIntoView(info.from, { y: 'start', yMargin: 24 }),
+    })
+    editorView.focus()
+}
+
+defineExpose({ goToLine })
 </script>
 
 <template>

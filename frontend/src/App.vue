@@ -21,7 +21,7 @@ import BankPartition from './components/BankPartition.vue'
 import PinAfSelector from './components/PinAfSelector.vue'
 import StateMachineEditor from './components/StateMachineEditor.vue'
 import SleepConfig from './components/SleepConfig.vue'
-import YamlEditor from './components/YamlEditor.vue'
+import YamlWorkspace from './components/YamlWorkspace.vue'
 import PdfViewer from './components/PdfViewer.vue'
 import LuigiPanel from './components/LuigiPanel.vue'
 import MarketplacePanel from './components/MarketplacePanel.vue'
@@ -117,6 +117,25 @@ async function luigiImportUrl(url: string): Promise<string> {
 
 /** Active tab: 0=Hardware, 1=Tasks, 2=Bind, 3=Behavior, 4=YAML */
 const activeTab = ref<'chip' | 'schematic' | 'clock' | 'bank' | 'tasks' | 'bind' | 'behavior' | 'yaml'>('chip')
+
+/** Six YAML layers bundled for the directory + editor workspace. */
+const yamlLayers = computed(() => ({
+    hardware: hardwareYamlRef.value,
+    task: taskYamlRef.value,
+    components: componentsYamlRef.value,
+    bind: bindYamlRef.value,
+    params: paramsYamlRef.value,
+    pubsub: pubsubYamlRef.value,
+}))
+
+function updateYamlLayer(layer: string, value: string) {
+    if (layer === 'hardware') hardwareYamlRef.value = value
+    else if (layer === 'task') taskYamlRef.value = value
+    else if (layer === 'components') componentsYamlRef.value = value
+    else if (layer === 'bind') bindYamlRef.value = value
+    else if (layer === 'params') paramsYamlRef.value = value
+    else if (layer === 'pubsub') pubsubYamlRef.value = value
+}
 
 // ---- Six-layer YAML: three layers have structured models; components/params/pubsub are raw YAML for now ----
 const {
@@ -974,33 +993,11 @@ cd hw2c && pip install -e .</code></pre>
                     </div>
                     <div v-if="genError" class="gen-error">{{ genError }}</div>
 
-                    <!-- Six-pane YAML preview -->
-                    <div class="yaml-multi-pane">
-                        <div class="yaml-pane">
-                            <div class="yaml-pane-title">hardware.yaml</div>
-                            <YamlEditor v-model="hardwareYamlRef" />
-                        </div>
-                        <div class="yaml-pane">
-                            <div class="yaml-pane-title">task.yaml</div>
-                            <YamlEditor v-model="taskYamlRef" />
-                        </div>
-                        <div class="yaml-pane">
-                            <div class="yaml-pane-title">components.yaml</div>
-                            <YamlEditor v-model="componentsYamlRef" />
-                        </div>
-                        <div class="yaml-pane">
-                            <div class="yaml-pane-title">bind.yaml</div>
-                            <YamlEditor v-model="bindYamlRef" />
-                        </div>
-                        <div class="yaml-pane">
-                            <div class="yaml-pane-title">params.yaml</div>
-                            <YamlEditor v-model="paramsYamlRef" />
-                        </div>
-                        <div class="yaml-pane">
-                            <div class="yaml-pane-title">pubsub.yaml</div>
-                            <YamlEditor v-model="pubsubYamlRef" />
-                        </div>
-                    </div>
+                    <!-- Directory + single-editor YAML workspace -->
+                    <YamlWorkspace
+                        :layers="yamlLayers"
+                        @update:layer="updateYamlLayer"
+                    />
                 </div>
             </section>
 
@@ -1407,6 +1404,7 @@ cd hw2c && pip install -e .</code></pre>
 }
 .tab-yaml {
     padding-top: 0.5rem;
+    overflow: hidden;
 }
 
 .gen-bar { display: flex; gap: 0.4rem; margin-bottom: 0.5rem; }
