@@ -26,6 +26,7 @@ import PdfViewer from './components/PdfViewer.vue'
 import LuigiPanel from './components/LuigiPanel.vue'
 import MarketplacePanel from './components/MarketplacePanel.vue'
 import WorkspacePanel from './components/WorkspacePanel.vue'
+import DebugConsole from './components/DebugConsole.vue'
 import { validate, type PinAssignment } from './composables/ConstraintEngine'
 import { getMcuDocUrls } from './composables/useMcudoc'
 
@@ -111,9 +112,16 @@ function getCurrentLayers(): Record<string, string> {
 
 // ---- Debug ----
 const showDebugPanel = ref(false)
+const debugBtnRef = ref<HTMLButtonElement | null>(null)
+
+function closeDebugPanel() {
+    showDebugPanel.value = false
+    void nextTick(() => debugBtnRef.value?.focus())
+}
 
 function toggleDebugPanel() {
-    showDebugPanel.value = !showDebugPanel.value
+    if (showDebugPanel.value) closeDebugPanel()
+    else showDebugPanel.value = true
 }
 
 /** Apply YAML layers (from the marketplace or a remote import) and reload models. */
@@ -699,7 +707,7 @@ async function luigiFlash() {
             <span class="header-sub">Hardware-to-Code Visual Parser</span>
             <span class="header-spacer"></span>
             <!-- Debug button -->
-            <button class="debug-btn" @click="toggleDebugPanel" title="在线调试">
+            <button ref="debugBtnRef" class="debug-btn" @click="toggleDebugPanel" title="在线调试（需 HW2C_ENABLE_FLASH=1）">
                 🐛 Debug
             </button>
             <!-- Workspace button -->
@@ -759,24 +767,9 @@ async function luigiFlash() {
         </div>
 
         <!-- Debug panel -->
-        <div v-if="showDebugPanel" class="debug-overlay" @click.self="toggleDebugPanel">
+        <div v-show="showDebugPanel" class="debug-overlay" @click.self="closeDebugPanel">
             <div class="debug-panel-content">
-                <div class="debug-header">
-                    <h2>🐛 Online Debug</h2>
-                    <button class="close-btn" @click="toggleDebugPanel">&times;</button>
-                </div>
-                <div class="debug-body">
-                    <p>后端已接入 GDB/MI 客户端：会话启动时自动连接 pyOCD gdbserver，支持真实断点、继续/暂停与 PC 读取。</p>
-                    <p class="debug-hint">
-                        启动会话：<code>POST /api/debug/session</code>（需 <code>HW2C_ENABLE_FLASH=1</code> 与 <code>confirm: true</code>，可传 ELF 路径加载符号），返回 GDB server 端口与 <code>mi_attached</code>。
-                    </p>
-                    <p class="debug-hint">
-                        断点与控制：<code>POST /api/debug/breakpoint</code>、<code>POST /api/debug/session/{id}/continue</code> / <code>interrupt</code>；状态与 SSE 流见 <code>/session/{id}/status</code> 与 <code>/stream/{id}</code>。
-                    </p>
-                    <p class="debug-hint">
-                        前端调试控制台界面尚未接入；RTT 控制台仍在规划中。
-                    </p>
-                </div>
+                <DebugConsole :open="showDebugPanel" @close="closeDebugPanel" />
             </div>
         </div>
 
@@ -1332,10 +1325,10 @@ cd hw2c && pip install -e .</code></pre>
 .debug-panel-content {
     background: var(--bg-card);
     border-radius: 8px;
-    max-width: 600px;
+    max-width: 900px;
     width: 100%;
-    max-height: 80vh;
-    overflow-y: auto;
+    max-height: 88vh;
+    overflow: hidden;
 }
 
 .debug-header {
