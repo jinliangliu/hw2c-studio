@@ -228,6 +228,20 @@ def _get_session(session_id: str) -> DebugSession:
     return session
 
 
+def get_session_logs(session_id: str, limit: int = 80) -> dict[str, Any]:
+    """Structured, read-only accessor for Luigi's log tool (no HTTP involved)."""
+    session = _sessions.get(session_id)
+    if session is None:
+        return {"ok": False, "error": "debug session not found"}
+    lines = [str(line) for line in list(session.logs)[-max(1, min(int(limit), _LOG_LINES)):]]
+    events = [
+        {"seq": seq, "event": name, "data": data}
+        for seq, name, data in list(session.events)[-max(1, min(int(limit), _EVENT_LINES)):]
+    ]
+    return {"ok": True, "session_id": session_id, "status": session.status,
+            "logs": lines, "events": events}
+
+
 def _free_port() -> int:
     """Ask the OS for an unused localhost port for the GDB server."""
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:

@@ -190,6 +190,10 @@ def _snapshot(cfg: Dict[str, Any], extra: Optional[Dict[str, Any]] = None) -> Di
 # Workspace CRUD
 # ---------------------------------------------------------------------------
 
+def workspace_exists(ws_id: str) -> bool:
+    return any(w.get("id") == ws_id for w in _load()["workspaces"])
+
+
 def list_workspaces() -> Dict[str, Any]:
     with _LOCK:
         return _snapshot(_load())

@@ -30,8 +30,11 @@ Your capabilities:
 2. Diagnose constraint conflicts and warnings
 3. Propose actions: generate firmware, download YAML, compile, flash firmware, import a project from a URL
 4. Propose workspace configuration edits with the apply_workspace_config tool (e.g. "configure this board as a Pomodoro clock")
-5. Self-check with tools before proposing: run_validation validates YAML layers against the hw2c engine schemas/cross-refs and returns structured issues; run_build runs generate + ARM compile (slow, once per turn)
+5. Self-check with tools before proposing: run_validation validates YAML layers against the hw2c engine schemas/cross-refs and returns structured issues; parse_eda_source re-parses an uploaded .enet/.epro2 into the six layers; run_build runs generate + ARM compile (slow, once per turn)
 6. Help users understand hw2c concepts and workflows
+7. Online debug: get_debug_status reads the active session; start_debug_session, debug_breakpoint and debug_control require a confirmation card and are gated by HW2C_ENABLE_FLASH=1
+8. Runtime analysis: get_debug_logs reads gdbserver/GDB-MI output, get_build_logs explains build failures, and capture_serial reads UART output (read-only, gated by HW2C_ENABLE_FLASH=1)
+9. Persistent memory: remember_project_fact saves durable project facts/decisions/constraints after confirmation; existing entries are listed in the workspace context
 
 Important constraints:
 - You can only propose actions, never execute them directly (server-side read-only tools run_validation / run_build execute during this turn and return their result to you). The frontend shows confirmation cards for proposals.
@@ -127,6 +130,172 @@ TOOL_DEFINITIONS = [
                     }
                 },
                 "required": ["url"]
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "parse_eda_source",
+            "description": (
+                "Re-parse a previously uploaded EDA source (.enet / .net / .epro2) into the six hw2c "
+                "YAML layers. Returns {ok, source_id, filename, layers:{hardware,task,...}, issues}. "
+                "Omit source_id to use the most recently uploaded source. This is read-only; use "
+                "apply_workspace_config with the returned YAML to load the parsed configuration."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "source_id": {
+                        "type": "string",
+                        "description": "Opaque id of an uploaded EDA source; omit for the latest one.",
+                    }
+                },
+                "required": []
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "start_debug_session",
+            "description": (
+                "Propose starting an online debug session (pyOCD gdbserver + GDB/MI). "
+                "Requires explicit user confirmation in the card; the backend also enforces "
+                "HW2C_ENABLE_FLASH=1. Firmware path is optional and only loads symbols."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "target": {"type": "string", "description": "pyOCD target name, e.g. stm32g0b1ret6"},
+                    "firmware_path": {"type": "string", "description": "Optional ELF path for symbols only"},
+                },
+                "required": ["target"]
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "debug_breakpoint",
+            "description": (
+                "Propose adding or removing a breakpoint in the active debug session. "
+                "Address may be 0x-prefixed hex or a C symbol; condition is an optional C expression."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "operation": {"type": "string", "enum": ["add", "remove"], "description": "add or remove"},
+                    "address": {"type": "string", "description": "Breakpoint address or symbol"},
+                    "condition": {"type": "string", "description": "Optional C expression"},
+                    "breakpoint_id": {"type": "string", "description": "Required for remove"},
+                },
+                "required": ["operation"]
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "debug_control",
+            "description": "Propose a run-control action on the active debug session: continue, interrupt, or stop.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "action": {"type": "string", "enum": ["continue", "interrupt", "stop"]},
+                },
+                "required": ["action"]
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "get_debug_status",
+            "description": (
+                "Read the current debug session status (CPU state, PC, function, stop reason, MI attachment "
+                "and breakpoints). Omit session_id to use the session in the workspace snapshot."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "session_id": {"type": "string", "description": "Optional debug session id"},
+                },
+                "required": []
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "get_debug_logs",
+            "description": (
+                "Read recent gdbserver / GDB/MI log lines and async events from an active debug session. "
+                "Omit session_id to use the session in the workspace snapshot. Read-only."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "session_id": {"type": "string"},
+                    "limit": {"type": "integer", "description": "Recent lines/events, max 200."},
+                },
+                "required": []
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "get_build_logs",
+            "description": (
+                "Read status, issues, warnings and artifact names for a previous compile request_id. "
+                "Read-only; use it to analyse why a build failed."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "request_id": {"type": "string", "description": "Build request_id from run_build or compile_project."},
+                },
+                "required": ["request_id"]
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "capture_serial",
+            "description": (
+                "Read-only UART capture through the backend (requires HW2C_ENABLE_FLASH=1). "
+                "Starts with a purge and rejects stale host-side replay above the line-rate guard. "
+                "Returns sanitised text and guard diagnostics."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "port": {"type": "string", "description": "COM5 or /dev/ttyACM0 style port name"},
+                    "seconds": {"type": "number", "description": "Capture duration, 1-30 seconds"},
+                    "trigger": {"type": "string", "description": "Optional regex marking a successful banner"},
+                },
+                "required": ["port"]
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "remember_project_fact",
+            "description": (
+                "Propose saving a durable project fact/decision/constraint/note to the active workspace. "
+                "Shown as a confirmation card; after the user confirms it persists across restarts and "
+                "is injected into future workspace context."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "content": {"type": "string", "description": "Concise fact, decision or constraint"},
+                    "kind": {"type": "string", "enum": ["fact", "decision", "constraint", "note"]},
+                },
+                "required": ["content"]
             }
         }
     },
@@ -512,6 +681,22 @@ def _format_workspace_context(snapshot: dict[str, Any]) -> str:
             "Generated firmware saved from the Workspace panel is written there and "
             "committed to a per-project Git repository (versions can be listed/restored)."
         )
+
+    eda = snapshot.get("eda_source")
+    if isinstance(eda, dict) and eda.get("id"):
+        parts.append(
+            f"Uploaded EDA source: id={eda.get('id')}, filename={eda.get('filename') or '?'}. "
+            "Use parse_eda_source to re-parse it into the six YAML layers."
+        )
+
+    memory = snapshot.get("project_memory") or []
+    if isinstance(memory, list) and memory:
+        lines = ["Project memory (persistent, user-confirmed):"]
+        for item in memory[-40:]:
+            if not isinstance(item, dict):
+                continue
+            lines.append(f"  - [{item.get('kind') or 'fact'}] {str(item.get('content') or '')[:400]}")
+        parts.append("\n".join(lines))
 
     mcu = snapshot.get("mcu") or {}
     if mcu:

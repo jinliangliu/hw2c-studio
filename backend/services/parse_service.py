@@ -367,3 +367,40 @@ def parse_to_layers(
         "pubsub_yaml": pubsub_yaml,
         "issues": issues,
     }
+
+
+def parse_eda_bytes(data: bytes, filename: str = "source", bom_bytes: bytes | None = None) -> dict:
+    """Parse uploaded EDA bytes into the six YAML layers.
+
+    Handles EasyEDA Pro ``.epro2`` archives as well as plain ``.enet``/``.net``
+    text.  Returns the same data-only shape as :func:`parse_to_layers`.
+    """
+    name = str(filename or "source")
+    lowered = name.lower()
+    try:
+        if lowered.endswith(".epro2") or data[:4] == b"PK\x03\x04":
+            from services.epro2_parser import parse_epro2
+
+            parsed = parse_epro2(data)
+            netlist_text = parsed["enet_json"]
+        else:
+            netlist_text = data.decode("utf-8", errors="replace")
+    except Exception as exc:  # noqa: BLE001 - keep the tool contract data-only
+        return {
+            "hardware_yaml": "",
+            "task_yaml": "",
+            "components_yaml": "",
+            "bind_yaml": "",
+            "params_yaml": "",
+            "pubsub_yaml": "",
+            "issues": [{
+                "severity": "ERROR",
+                "code": "E_EDA_PARSE_FAILED",
+                "message": f"{type(exc).__name__}: {exc}"[:200],
+                "layer": "hardware",
+                "path": name,
+            }],
+        }
+
+    bom_text = bom_bytes.decode("utf-8", errors="replace") if bom_bytes else None
+    return parse_to_layers(netlist_text=netlist_text, bom_text=bom_text, filename=name)

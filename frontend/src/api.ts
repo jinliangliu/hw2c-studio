@@ -280,6 +280,109 @@ export async function uploadNetlist(
     return resp.json()
 }
 
+export interface EdaSource {
+    id: string
+    filename: string
+    size: number
+    bom_filename?: string | null
+    created_at: string
+}
+
+export async function saveEdaSource(
+    netlistFile: File,
+    bomFile?: File,
+): Promise<EdaSource> {
+    const form = new FormData()
+    form.append('netlist', netlistFile)
+    if (bomFile) form.append('bom', bomFile)
+    const resp = await fetch(`${BASE}/eda/sources`, { method: 'POST', body: form })
+    if (!resp.ok) {
+        const text = await resp.text()
+        throw new Error(`保存 EDA 源文件失败 (${resp.status}): ${text.slice(0, 200)}`)
+    }
+    return resp.json()
+}
+
+export interface DebugStartResult {
+    session_id: string
+    status: string
+    message: string
+    port: number
+    mi_attached: boolean
+}
+
+export async function debugStart(target: string, firmwarePath?: string): Promise<DebugStartResult> {
+    const resp = await fetch(`${BASE}/debug/session`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ target, firmware_path: firmwarePath || undefined, confirm: true }),
+    })
+    if (!resp.ok) throw new Error(`启动调试会话失败 (${resp.status}): ${(await resp.text()).slice(0, 200)}`)
+    return resp.json()
+}
+
+export async function debugStatus(sessionId: string): Promise<Record<string, unknown>> {
+    const resp = await fetch(`${BASE}/debug/session/${encodeURIComponent(sessionId)}/status`)
+    if (!resp.ok) throw new Error(`读取调试状态失败 (${resp.status})`)
+    return resp.json()
+}
+
+export async function debugAddBreakpoint(sessionId: string, address: string, condition?: string): Promise<Record<string, unknown>> {
+    const resp = await fetch(`${BASE}/debug/breakpoint`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ session_id: sessionId, address, condition: condition || undefined }),
+    })
+    if (!resp.ok) throw new Error(`添加断点失败 (${resp.status}): ${(await resp.text()).slice(0, 200)}`)
+    return resp.json()
+}
+
+export async function debugRemoveBreakpoint(sessionId: string, breakpointId: string): Promise<Record<string, unknown>> {
+    const resp = await fetch(`${BASE}/debug/breakpoint/${encodeURIComponent(breakpointId)}?session_id=${encodeURIComponent(sessionId)}`, { method: 'DELETE' })
+    if (!resp.ok) throw new Error(`删除断点失败 (${resp.status})`)
+    return resp.json()
+}
+
+export async function debugControl(sessionId: string, action: 'continue' | 'interrupt' | 'stop'): Promise<Record<string, unknown>> {
+    const resp = await fetch(`${BASE}/debug/session/${encodeURIComponent(sessionId)}/${action}`, { method: 'POST' })
+    if (!resp.ok) throw new Error(`调试控制失败 (${resp.status}): ${(await resp.text()).slice(0, 200)}`)
+    return resp.json()
+}
+
+export interface ProjectMemoryEntry {
+    id: string
+    workspace_id: string
+    kind: 'fact' | 'decision' | 'constraint' | 'note'
+    content: string
+    source: string
+    created_at: string
+}
+
+export async function listProjectMemory(workspaceId: string): Promise<ProjectMemoryEntry[]> {
+    const resp = await fetch(`${BASE}/workspaces/${encodeURIComponent(workspaceId)}/memory`)
+    if (!resp.ok) throw new Error(`读取项目记忆失败 (${resp.status})`)
+    return (await resp.json()).entries || []
+}
+
+export async function addProjectMemory(
+    workspaceId: string,
+    content: string,
+    kind: ProjectMemoryEntry['kind'] = 'fact',
+): Promise<ProjectMemoryEntry> {
+    const resp = await fetch(`${BASE}/workspaces/${encodeURIComponent(workspaceId)}/memory`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ content, kind, source: 'user' }),
+    })
+    if (!resp.ok) throw new Error(`保存项目记忆失败 (${resp.status})`)
+    return (await resp.json()).entry
+}
+
+export async function deleteProjectMemory(workspaceId: string, entryId: string): Promise<void> {
+    const resp = await fetch(`${BASE}/workspaces/${encodeURIComponent(workspaceId)}/memory/${encodeURIComponent(entryId)}`, { method: 'DELETE' })
+    if (!resp.ok) throw new Error(`删除项目记忆失败 (${resp.status})`)
+}
+
 /** POST current YAMLs → download generated project zip. */
 export async function generateFirmware(
     hardwareYaml: string,

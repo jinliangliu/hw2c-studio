@@ -1,7 +1,8 @@
 <script setup lang="ts">
 import { ref, computed, nextTick, onMounted, onUnmounted } from 'vue'
 import type { ParseResponse, EngineHealth } from './api'
-import { uploadNetlist, generateFirmware, checkEngineHealth, submitBuild, getBuildStatus, flashPlan, flashWrite, importFromUrl } from './api'
+import { uploadNetlist, saveEdaSource, generateFirmware, checkEngineHealth, submitBuild, getBuildStatus, flashPlan, flashWrite, importFromUrl, debugStart, debugStatus, debugAddBreakpoint, debugRemoveBreakpoint, debugControl, listProjectMemory, addProjectMemory } from './api'
+import type { EdaSource, DebugStartResult, ProjectMemoryEntry } from './api'
 import { useHardwareModel } from './composables/useHardwareModel'
 import type { PinModel, SleepModel, FlashPartition } from './composables/useHardwareModel'
 import { useTaskModel } from './composables/useTaskModel'
@@ -32,6 +33,13 @@ import { getMcuDocUrls } from './composables/useMcudoc'
 
 // ---- Reactive state ----
 const results       = ref<ParseResponse | null>(null)
+/** Last uploaded EDA source, kept on the server so Luigi can re-parse it. */
+const edaSource     = ref<EdaSource | null>(null)
+/** Debug session shared between Luigi proposals and the DebugConsole panel. */
+const debugSession  = ref<DebugStartResult | null>(null)
+const debugState    = ref<object | null>(null)
+/** Persistent project facts injected into Luigi's context. */
+const projectMemory = ref<ProjectMemoryEntry[]>([])
 const loading       = ref(false)
 const error         = ref('')
 const hardwareYamlRef = ref('')
@@ -90,12 +98,26 @@ async function loadActiveWorkspace() {
         const data = await resp.json()
         const ws = (data.workspaces || []).find((w: ActiveWorkspaceInfo) => w.id === data.active_id)
         activeWorkspace.value = ws ? { id: ws.id, name: ws.name, path: ws.path } : null
+        await loadProjectMemory()
     } catch { /* backend unavailable — the panel shows the error when opened */ }
+}
+
+async function loadProjectMemory() {
+    if (!activeWorkspace.value) {
+        projectMemory.value = []
+        return
+    }
+    try {
+        projectMemory.value = await listProjectMemory(activeWorkspace.value.id)
+    } catch {
+        projectMemory.value = []
+    }
 }
 
 function onWorkspaceChanged(snapshot: { active_id: string; workspaces: ActiveWorkspaceInfo[] }) {
     const ws = snapshot.workspaces.find(w => w.id === snapshot.active_id)
     activeWorkspace.value = ws ? { id: ws.id, name: ws.name, path: ws.path } : null
+    void loadProjectMemory()
 }
 
 /** Current six YAML layers (used by the Workspace panel to generate + commit). */
@@ -319,6 +341,12 @@ async function handleParse(netlistFile: File, bomFile?: File) {
         }
         results.value = data
         results.value.clock = data.clock ?? undefined
+        // Keep a server-side copy so Luigi can re-parse the EDA source later.
+        try {
+            edaSource.value = await saveEdaSource(netlistFile, bomFile)
+        } catch {
+            edaSource.value = null
+        }
         // A newly parsed netlist replaces the workspace; old undo snapshots
         // would restore layers that no longer match this hardware.
         configSnapshots.length = 0
@@ -345,6 +373,7 @@ async function handleParse(netlistFile: File, bomFile?: File) {
     } catch (e: any) {
         error.value = e.message || 'Unknown error'
         results.value = null
+        edaSource.value = null
         hardwareYamlRef.value = ''
         taskYamlRef.value = ''
         componentsYamlRef.value = ''
@@ -534,6 +563,9 @@ function handleUpdateFlashPartitions(partitions: FlashPartition[]) {
 function luigiWorkspace() {
     return {
         workspace: activeWorkspace.value ? { ...activeWorkspace.value } : null,
+        eda_source: edaSource.value ? { ...edaSource.value } : null,
+        debug: debugSession.value ? { ...debugSession.value, ...(debugState.value || {}) } : null,
+        project_memory: projectMemory.value.map(m => ({ ...m })),
         mcu: results.value ? { ...hwModel.mcu } : null,
         pins: viewPins.value.map(p => ({ id: p.id, function: p.function, label: p.label, af: p.af })),
         peripherals: viewPeripherals.value.map(p => ({ name: p.name, type: p.type, bus: p.bus })),
@@ -696,6 +728,58 @@ async function luigiFlash() {
         throw new Error(`目标板内容与 ${bin.name} 完全一致，无需重复烧录`)
     }
 }
+
+/** Luigi-proposed debug tools. All are gated by the confirmation card in LuigiPanel. */
+async function luigiDebugStart(target: string, firmwarePath?: string) {
+    const created = await debugStart(target, firmwarePath)
+    debugSession.value = created
+    showDebugPanel.value = true
+    try {
+        debugState.value = await debugStatus(created.session_id)
+    } catch {
+        debugState.value = null
+    }
+    return `${created.message}（会话 ${created.session_id}）`
+}
+
+async function luigiDebugBreakpoint(
+    operation: 'add' | 'remove',
+    address: string,
+    condition?: string,
+    breakpointId?: string,
+) {
+    if (!debugSession.value) throw new Error('没有调试会话：请先通过 Luigi 启动会话')
+    const id = debugSession.value.session_id
+    if (operation === 'add') {
+        if (!address) throw new Error('断点地址或符号缺失')
+        await debugAddBreakpoint(id, address, condition)
+        debugState.value = await debugStatus(id)
+        return `已在 ${address} 设置断点${condition ? `（条件：${condition}）` : ''}`
+    }
+    if (!breakpointId) throw new Error('删除断点缺少 breakpoint_id')
+    await debugRemoveBreakpoint(id, breakpointId)
+    debugState.value = await debugStatus(id)
+    return `已删除断点 ${breakpointId}`
+}
+
+async function luigiDebugControl(action: 'continue' | 'interrupt' | 'stop') {
+    if (!debugSession.value) throw new Error('没有调试会话：请先通过 Luigi 启动会话')
+    await debugControl(debugSession.value.session_id, action)
+    if (action === 'stop') {
+        debugSession.value = null
+        debugState.value = null
+        return '调试会话已停止'
+    }
+    debugState.value = await debugStatus(debugSession.value.session_id)
+    return action === 'continue' ? '目标已继续运行' : '目标已暂停'
+}
+
+async function luigiRememberFact(content: string, kind: ProjectMemoryEntry['kind']) {
+    if (!activeWorkspace.value) throw new Error('没有激活工作区，无法保存项目记忆')
+    const entry = await addProjectMemory(activeWorkspace.value.id, content, kind)
+    await loadProjectMemory()
+    return `已保存到「${activeWorkspace.value.name}」项目记忆（${entry.kind}）`
+}
 </script>
 
 <template>
@@ -769,7 +853,13 @@ async function luigiFlash() {
         <!-- Debug panel -->
         <div v-show="showDebugPanel" class="debug-overlay" @click.self="closeDebugPanel">
             <div class="debug-panel-content">
-                <DebugConsole :open="showDebugPanel" @close="closeDebugPanel" />
+                <DebugConsole
+                    :open="showDebugPanel"
+                    :external-session="debugSession"
+                    @close="closeDebugPanel"
+                    @session-change="(s) => debugSession = s"
+                    @status-change="(s) => debugState = s"
+                />
             </div>
         </div>
 
@@ -1110,6 +1200,10 @@ cd hw2c && pip install -e .</code></pre>
             :on-import-url="luigiImportUrl"
             :on-apply-config="luigiApplyConfig"
             :on-undo-config="luigiUndoConfig"
+            :on-debug-start="luigiDebugStart"
+            :on-debug-breakpoint="luigiDebugBreakpoint"
+            :on-debug-control="luigiDebugControl"
+            :on-remember-fact="luigiRememberFact"
         />
     </div>
 </template>

@@ -8,6 +8,7 @@ handles two kinds of tool calls:
     - ``run_validation``: hw2c engine schema + cross-ref validation
       (``services.validate_service.validate_config``) on the current workspace
       YAML or proposed layer overrides;
+    - ``parse_eda_source``: re-parse an uploaded EDA source into six YAML layers;
     - ``run_build``: full hw2c generate + ARM compile in a temp dir through the
       async build service (no flashing, budget 1 per turn).
 * **Proposal tools** that produce a confirmation card for the frontend
@@ -34,7 +35,9 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import yaml
 
-from services import generate_service, remote_import, validate_service
+from services import eda_source_store, flash_service, generate_service, parse_service, remote_import, validate_service
+from services.flash_service import FlashError
+from routes import debug as debug_routes
 from services.llm_service import LLMConfig, TOOL_DEFINITIONS, build_messages, call_llm
 from services.remote_import import RemoteImportError
 
@@ -44,6 +47,9 @@ from services.remote_import import RemoteImportError
 
 _MAX_STEPS = 8            # LLM calls per user message (covers tool loops + repairs)
 _VALIDATION_BUDGET = 6    # explicit run_validation calls per turn
+_PARSE_BUDGET = 2         # EDA re-parse calls per turn
+_DEBUG_STATUS_BUDGET = 3  # read-only debug status calls per turn
+_LOG_TOOL_BUDGET = 3      # log/status readers per turn
 _BUILD_BUDGET = 1         # run_build calls per turn (slow: generate + compile)
 _REPAIR_BUDGET = 2        # forced apply_workspace_config repairs per turn
 _BUILD_TIMEOUT_S = 150
@@ -54,7 +60,8 @@ _TASK_MAX_ROUNDS = 3
 _TASK_MAX_STEPS_KEPT = 24
 
 _FORCED_APPLY = {"type": "function", "function": {"name": "apply_workspace_config"}}
-_SERVER_TOOLS = ("run_validation", "run_build")
+_SERVER_TOOLS = ("run_validation", "run_build", "parse_eda_source", "get_debug_status",
+                 "get_debug_logs", "get_build_logs", "capture_serial")
 _PENDING_CARD_HINTS = ("确认卡", "提交的配置改动", "配置改动如下", "下面是配置")
 _MAX_LAYER_BYTES = 256 * 1024
 # Replies that tell the user some layers were not validated. When the final
@@ -89,6 +96,15 @@ _LLM_TOOL_PROPOSALS: Dict[str, Tuple[str, str]] = {
 _TOOL_LABELS: Dict[str, str] = {
     "run_validation": "引擎校验",
     "run_build": "生成与编译检查",
+    "parse_eda_source": "解析 EDA 工程",
+    "get_debug_status": "读取调试状态",
+    "start_debug_session": "启动调试会话",
+    "debug_breakpoint": "设置调试断点",
+    "debug_control": "调试运行控制",
+    "get_debug_logs": "读取调试日志",
+    "get_build_logs": "读取构建日志",
+    "capture_serial": "抓取串口日志",
+    "remember_project_fact": "保存项目记忆",
     "apply_workspace_config": "提交配置改动",
     "generate_firmware": "生成固件",
     "download_yaml": "下载 YAML",
@@ -201,6 +217,15 @@ def _build_summary(res: Dict[str, Any]) -> str:
     first = str((issues[0] or {}).get("message") or "")[:150] if issues else ""
     base = f"失败（status={res.get('status')}, compile_check={res.get('compile_check')}）"
     return f"{base} · {first}" if first else base
+
+
+def _parse_summary(res: Dict[str, Any]) -> str:
+    if not res.get("ok"):
+        return f"解析失败 · {str(res.get('error') or '')[:150]}"
+    layers = res.get("layers") or {}
+    issues = res.get("issues") or []
+    warnings = sum(1 for i in issues if i.get("severity") in ("WARNING", "INFO"))
+    return f"解析 {res.get('filename') or 'EDA 源'} · {len(layers)} 层 · {warnings} 个告警"
 
 
 # ---------------------------------------------------------------------------
@@ -341,6 +366,68 @@ def proposal_from_tool(
             return None
         return _import_proposal(url)
 
+    if function_name == "start_debug_session":
+        target = str(arguments.get("target") or "").strip()
+        if not re.match(r"^[A-Za-z0-9][A-Za-z0-9_.\-]{0,63}$", target):
+            return None
+        return {
+            "action": "debug_start",
+            "label": "启动调试会话",
+            "summary": f"启动 pyOCD gdbserver 并附着 GDB/MI（目标 {target}）。需在确认卡中确认。",
+            "params": {"target": target, "firmware_path": str(arguments.get("firmware_path") or "")},
+        }
+
+    if function_name == "debug_breakpoint":
+        operation = str(arguments.get("operation") or "").strip()
+        if operation not in ("add", "remove"):
+            return None
+        address = str(arguments.get("address") or "").strip()
+        bp_id = str(arguments.get("breakpoint_id") or "").strip()
+        if operation == "add":
+            if not re.match(r"^(0[xX][0-9a-fA-F]{1,16}|[A-Za-z_][A-Za-z0-9_]{0,127})$", address):
+                return None
+            return {
+                "action": "debug_breakpoint",
+                "label": "添加调试断点",
+                "summary": f"在地址/符号 {address} 设置断点，条件：{str(arguments.get('condition') or '无')}。",
+                "params": {"operation": "add", "address": address,
+                           "condition": str(arguments.get("condition") or "")},
+            }
+        if not bp_id:
+            return None
+        return {
+            "action": "debug_breakpoint",
+            "label": "删除调试断点",
+            "summary": f"删除断点 {bp_id}。",
+            "params": {"operation": "remove", "breakpoint_id": bp_id},
+        }
+
+    if function_name == "debug_control":
+        action = str(arguments.get("action") or "").strip()
+        if action not in ("continue", "interrupt", "stop"):
+            return None
+        labels = {"continue": "继续运行", "interrupt": "暂停目标", "stop": "停止调试会话"}
+        return {
+            "action": "debug_control",
+            "label": labels[action],
+            "summary": f"对当前调试会话执行「{labels[action]}」，需在确认卡中确认。",
+            "params": {"action": action},
+        }
+
+    if function_name == "remember_project_fact":
+        content = str(arguments.get("content") or "").strip()
+        if not content or len(content) > 1200:
+            return None
+        kind = str(arguments.get("kind") or "fact")
+        if kind not in ("fact", "decision", "constraint", "note"):
+            return None
+        return {
+            "action": "remember_project_fact",
+            "label": "保存项目记忆",
+            "summary": f"将以下内容保存到当前工作区的项目记忆（{kind}）：{content[:200]}",
+            "params": {"content": content, "kind": kind},
+        }
+
     mapped = _LLM_TOOL_PROPOSALS.get(function_name)
     if not mapped:
         return None
@@ -384,6 +471,124 @@ def format_engine_issues(issues: List[dict], limit: int = 12) -> str:
 def _issue(severity: str, code: str, message: str, layer: str = "", path: str = "") -> dict:
     return {"severity": severity, "code": code, "message": str(message)[:200],
             "layer": layer, "path": path}
+
+
+def parse_eda_tool(arguments: Dict[str, Any]) -> Dict[str, Any]:
+    """Re-parse an uploaded EDA source read-only; the model decides what to apply."""
+    source_id = str(arguments.get("source_id") or "").strip()
+    if not source_id:
+        sources = eda_source_store.list_sources()
+        if not sources:
+            return {"ok": False, "error": "no uploaded EDA source; upload a .enet/.epro2 file first"}
+        source_id = str(sources[0].get("id") or "")
+    try:
+        data, filename, bom_bytes = eda_source_store.read(source_id)
+    except KeyError:
+        return {"ok": False, "error": f"EDA source {source_id} not found"}
+    parsed = parse_service.parse_eda_bytes(data, filename, bom_bytes)
+    errors = [i for i in (parsed.get("issues") or [])
+              if i.get("severity") in ("ERROR", "CRITICAL")]
+    layers = {
+        name: parsed.get(f"{name}_yaml") or ""
+        for name in ("hardware", "task", "components", "bind", "params", "pubsub")
+        if parsed.get(f"{name}_yaml")
+    }
+    return {
+        "ok": not errors,
+        "source_id": source_id,
+        "filename": filename,
+        "layers": layers,
+        "issues": (parsed.get("issues") or [])[:12],
+        "note": "Apply the returned YAML via apply_workspace_config if the user wants it in the workspace.",
+    }
+
+
+def _debug_summary(res: Dict[str, Any]) -> str:
+    if not res.get("ok"):
+        return f"读取失败 · {str(res.get('error') or '')[:140]}"
+    return (
+        f"{res.get('target') or '?'} · CPU={res.get('cpu_state') or 'unknown'} · "
+        f"PC={res.get('program_counter') or '—'} · 断点 {len(res.get('breakpoints') or [])}"
+    )
+
+
+def _log_summary(res: Dict[str, Any]) -> str:
+    if not res.get("ok"):
+        return f"读取失败 · {str(res.get('error') or '')[:140]}"
+    if "logs" in res:
+        return f"调试日志 {len(res.get('logs') or [])} 行 · 事件 {len(res.get('events') or [])} 条"
+    if "text" in res:
+        return f"串口 {res.get('bytes') or 0} B · 回放告警 {res.get('rate_guard_trips') or 0}"
+    return f"构建 {res.get('status') or '?'} · {len(res.get('issues') or [])} 个问题"
+
+
+async def debug_status_tool(arguments: Dict[str, Any], workspace: Dict[str, Any]) -> Dict[str, Any]:
+    """Read-only debug status; never starts, stops or mutates a session."""
+    session_id = str(arguments.get("session_id") or "").strip()
+    if not session_id:
+        debug = workspace.get("debug") if isinstance(workspace.get("debug"), dict) else {}
+        session_id = str(debug.get("session_id") or "")
+    if not session_id:
+        return {"ok": False, "error": "no active debug session in the workspace"}
+    try:
+        data = await debug_routes.get_debug_status(session_id)
+    except Exception as exc:  # noqa: BLE001 - HTTPException detail is intentionally sanitised
+        detail = getattr(exc, "detail", str(exc))
+        return {"ok": False, "error": str(detail)[:200]}
+    return {"ok": True, **data}
+
+
+def get_debug_logs_tool(arguments: Dict[str, Any], workspace: Dict[str, Any]) -> Dict[str, Any]:
+    session_id = str(arguments.get("session_id") or "").strip()
+    if not session_id:
+        debug = workspace.get("debug") if isinstance(workspace.get("debug"), dict) else {}
+        session_id = str(debug.get("session_id") or "")
+    if not session_id:
+        return {"ok": False, "error": "no active debug session in the workspace"}
+    try:
+        limit = int(arguments.get("limit") or 80)
+    except (TypeError, ValueError):
+        limit = 80
+    result = debug_routes.get_session_logs(session_id, limit)
+    return {"ok": bool(result.get("ok")), **result}
+
+
+async def get_build_logs_tool(arguments: Dict[str, Any]) -> Dict[str, Any]:
+    request_id = str(arguments.get("request_id") or "").strip()
+    if not request_id:
+        return {"ok": False, "error": "request_id is required"}
+    try:
+        data = await asyncio.to_thread(generate_service.get_status, request_id)
+    except generate_service.BuildError as exc:
+        return {"ok": False, "error": str(getattr(exc, "message", exc))[:200],
+                "code": str(getattr(exc, "code", "E_BUILD"))}
+    artifacts = data.get("artifact_manifest") or []
+    return {
+        "ok": data.get("status") == "succeeded",
+        "status": data.get("status"),
+        "compile_check": data.get("compile_check"),
+        "issues": (data.get("issues") or [])[:10],
+        "warnings": (data.get("warnings") or [])[:10],
+        "artifacts": [str(a.get("name")) for a in artifacts if isinstance(a, dict)][:20],
+    }
+
+
+def capture_serial_tool(arguments: Dict[str, Any]) -> Dict[str, Any]:
+    port = str(arguments.get("port") or "").strip()
+    if not port:
+        return {"ok": False, "error": "serial port is required"}
+    try:
+        seconds = float(arguments.get("seconds") or 3)
+    except (TypeError, ValueError):
+        return {"ok": False, "error": "seconds must be a number"}
+    trigger = str(arguments.get("trigger") or "")
+    try:
+        return flash_service.capture_serial(port, seconds, trigger)
+    except FlashError as exc:
+        return {"ok": False, "error": flash_service.safe_message(str(getattr(exc, "message", exc)))[:200],
+                "code": str(getattr(exc, "code", "E_SERIAL"))}
+    except Exception as exc:  # noqa: BLE001 - never leak a traceback to the model
+        return {"ok": False, "error": flash_service.safe_message(f"{type(exc).__name__}: {exc}")[:200]}
 
 
 def run_validation_tool(base_layers: Dict[str, Any], arguments: Dict[str, Any]) -> Dict[str, Any]:
@@ -623,7 +828,11 @@ async def run_llm_turn(
     )
     base_layers = workspace.get("yaml_layers") if isinstance(workspace.get("yaml_layers"), dict) else {}
     state: Dict[str, Any] = {
+        "workspace": workspace,
         "validation_left": _VALIDATION_BUDGET,
+        "parse_left": _PARSE_BUDGET,
+        "debug_status_left": _DEBUG_STATUS_BUDGET,
+        "log_left": _LOG_TOOL_BUDGET,
         "build_left": _BUILD_BUDGET,
         "repair_left": _REPAIR_BUDGET,
         "baseline_issues": None,
@@ -685,6 +894,77 @@ async def run_llm_turn(
                         await _record_step(
                             task, emit,
                             tool="run_validation",
+                            status="ok" if res.get("ok") else "error",
+                            summary=summary,
+                            duration_ms=int((time.monotonic() - t0) * 1000),
+                        )
+                        outputs[p["id"]] = _json_tool_result(res)
+                    elif p["fn"] == "parse_eda_source":
+                        if state["parse_left"] <= 0:
+                            outputs[p["id"]] = _json_tool_result({
+                                "ok": False,
+                                "error": "parse_eda_source budget exhausted for this turn; "
+                                         "use the already returned layers or answer the user",
+                            })
+                            state["last_error"] = "EDA 解析本轮次数已用完"
+                            continue
+                        state["parse_left"] -= 1
+                        await _emit(emit, {"type": "status", "text": "正在解析上传的 EDA 工程…"})
+                        res = await asyncio.to_thread(parse_eda_tool, p["args"])
+                        summary = _parse_summary(res)
+                        if not res.get("ok"):
+                            state["last_error"] = summary
+                        await _record_step(
+                            task, emit,
+                            tool="parse_eda_source",
+                            status="ok" if res.get("ok") else "error",
+                            summary=summary,
+                            duration_ms=int((time.monotonic() - t0) * 1000),
+                        )
+                        outputs[p["id"]] = _json_tool_result(res)
+                    elif p["fn"] in ("get_debug_logs", "get_build_logs", "capture_serial"):
+                        if state["log_left"] <= 0:
+                            outputs[p["id"]] = _json_tool_result({
+                                "ok": False, "error": "log tool budget exhausted for this turn",
+                            })
+                            continue
+                        state["log_left"] -= 1
+                        await _emit(emit, {"type": "status", "text": "正在读取运行日志…"})
+                        if p["fn"] == "get_debug_logs":
+                            res = await asyncio.to_thread(
+                                get_debug_logs_tool, p["args"], state["workspace"],
+                            )
+                        elif p["fn"] == "get_build_logs":
+                            res = await get_build_logs_tool(p["args"])
+                        else:
+                            res = await asyncio.to_thread(capture_serial_tool, p["args"])
+                        summary = _log_summary(res)
+                        if not res.get("ok"):
+                            state["last_error"] = summary
+                        await _record_step(
+                            task, emit,
+                            tool=p["fn"],
+                            status="ok" if res.get("ok") else "error",
+                            summary=summary,
+                            duration_ms=int((time.monotonic() - t0) * 1000),
+                        )
+                        outputs[p["id"]] = _json_tool_result(res)
+                    elif p["fn"] == "get_debug_status":
+                        if state["debug_status_left"] <= 0:
+                            outputs[p["id"]] = _json_tool_result({
+                                "ok": False,
+                                "error": "get_debug_status budget exhausted for this turn",
+                            })
+                            continue
+                        state["debug_status_left"] -= 1
+                        await _emit(emit, {"type": "status", "text": "正在读取调试会话状态…"})
+                        res = await debug_status_tool(p["args"], state["workspace"])
+                        summary = _debug_summary(res)
+                        if not res.get("ok"):
+                            state["last_error"] = summary
+                        await _record_step(
+                            task, emit,
+                            tool="get_debug_status",
                             status="ok" if res.get("ok") else "error",
                             summary=summary,
                             duration_ms=int((time.monotonic() - t0) * 1000),

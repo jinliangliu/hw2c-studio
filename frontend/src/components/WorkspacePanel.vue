@@ -41,6 +41,15 @@ interface ProjectInfo {
     last_commit: CommitInfo | null
 }
 
+interface MemoryEntry {
+    id: string
+    workspace_id: string
+    kind: 'fact' | 'decision' | 'constraint' | 'note'
+    content: string
+    source: string
+    created_at: string
+}
+
 const props = defineProps<{
     /** Getter returning the current six YAML layers from App state. */
     layers: () => Record<string, string>
@@ -81,6 +90,12 @@ const restoreTarget = ref<string | null>(null)
 const restoring = ref(false)
 const actionMsg = ref('')
 
+// persistent project memory
+const memoryEntries = ref<MemoryEntry[]>([])
+const memoryForm = ref({ kind: 'fact' as MemoryEntry['kind'], content: '' })
+const memoryBusy = ref(false)
+const memoryMsg = ref('')
+
 const activeWorkspace = computed(() => workspaces.value.find(w => w.id === activeId.value) || null)
 const layersReady = computed(() => !!(props.layers().hardware || '').trim())
 
@@ -106,6 +121,7 @@ function applySnapshot(data: WorkspaceSnapshot) {
     activeId.value = data.active_id || ''
     gitAvailable.value = data.git_available !== false
     emit('changed', { active_id: activeId.value, workspaces: workspaces.value })
+    void loadMemory()
 }
 
 async function refresh() {
@@ -343,6 +359,64 @@ async function confirmRestore(commit: string) {
     }
 }
 
+async function loadMemory() {
+    if (!activeId.value) {
+        memoryEntries.value = []
+        return
+    }
+    try {
+        const data = await api<{ entries: MemoryEntry[] }>(`/api/workspaces/${activeId.value}/memory`)
+        memoryEntries.value = data.entries || []
+    } catch {
+        memoryEntries.value = []
+    }
+}
+
+async function addMemory() {
+    const content = memoryForm.value.content.trim()
+    if (!content || !activeId.value) return
+    memoryBusy.value = true
+    memoryMsg.value = ''
+    try {
+        await api(`/api/workspaces/${activeId.value}/memory`, {
+            method: 'POST',
+            body: JSON.stringify({ content, kind: memoryForm.value.kind, source: 'user' }),
+        })
+        memoryForm.value.content = ''
+        await loadMemory()
+        memoryMsg.value = '已保存到当前工作区，后续会话可直接读取。'
+    } catch (e: unknown) {
+        memoryMsg.value = memoryErrorText(e instanceof Error ? e.message : String(e))
+    } finally {
+        memoryBusy.value = false
+    }
+}
+
+async function removeMemory(entry: MemoryEntry) {
+    if (!activeId.value) return
+    memoryBusy.value = true
+    memoryMsg.value = ''
+    try {
+        await api(`/api/workspaces/${activeId.value}/memory/${entry.id}`, { method: 'DELETE' })
+        await loadMemory()
+        memoryMsg.value = '已删除该条项目记忆。'
+    } catch (e: unknown) {
+        memoryMsg.value = memoryErrorText(e instanceof Error ? e.message : String(e))
+    } finally {
+        memoryBusy.value = false
+    }
+}
+
+function kindLabel(kind: MemoryEntry['kind']): string {
+    return { fact: '事实', decision: '决策', constraint: '约束', note: '备注' }[kind] || kind
+}
+
+function memoryErrorText(message: string): string {
+    if (/content is required/i.test(message)) return '内容不能为空。'
+    if (/exceeds|too long/i.test(message)) return '内容过长，请控制在 1200 字符以内。'
+    return message
+}
+
 function fmtWhen(iso?: string): string {
     if (!iso) return ''
     const d = new Date(iso)
@@ -453,6 +527,40 @@ onMounted(refresh)
                         </p>
                         <div v-if="genResult" class="ws-result" :class="{ ok: genResult.ok, err: !genResult.ok }">{{ genResult.text }}</div>
                     </div>
+                </section>
+
+                <!-- Persistent project memory -->
+                <section v-if="activeWorkspace" class="ws-section" aria-labelledby="memory-title">
+                    <div class="ws-section-head">
+                        <h3 id="memory-title">项目记忆（持久）</h3>
+                        <span class="ws-hint">{{ memoryEntries.length }} 条</span>
+                    </div>
+                    <form class="ws-form-row memory-form" novalidate @submit.prevent="addMemory">
+                        <label>
+                            类型
+                            <select v-model="memoryForm.kind">
+                                <option value="fact">事实</option>
+                                <option value="decision">决策</option>
+                                <option value="constraint">约束</option>
+                                <option value="note">备注</option>
+                            </select>
+                        </label>
+                        <label class="grow">
+                            内容
+                            <input v-model="memoryForm.content" type="text" maxlength="1200" placeholder="例如：SPI Flash 实际容量 1MB，CS 为 PB12" />
+                        </label>
+                        <button class="ws-btn primary" type="submit" :disabled="memoryBusy || !memoryForm.content.trim()">保存</button>
+                    </form>
+                    <p v-if="memoryMsg" class="ws-result err" role="alert">{{ memoryMsg }}</p>
+                    <p class="ws-hint">这些条目会随工作区持久化，并在后续会话中注入助手上下文；也可由助手通过确认卡写入。</p>
+                    <ul v-if="memoryEntries.length" class="memory-list">
+                        <li v-for="entry in memoryEntries" :key="entry.id">
+                            <span class="memory-kind">{{ kindLabel(entry.kind) }}</span>
+                            <span class="memory-content">{{ entry.content }}</span>
+                            <button class="ws-link" type="button" :disabled="memoryBusy" @click="removeMemory(entry)">删除</button>
+                        </li>
+                    </ul>
+                    <p v-else class="ws-empty">当前工作区还没有项目记忆。</p>
                 </section>
 
                 <!-- Projects + versions -->
@@ -647,4 +755,17 @@ onMounted(refresh)
 .ver-msg { font-size: 0.78rem; color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .ver-meta { font-size: 0.66rem; color: var(--text-dim); margin-top: 1px; }
 .ver-actions { flex: none; display: flex; align-items: center; gap: 6px; }
+
+.memory-form label { display: flex; flex-direction: column; gap: 4px; font-size: 0.72rem; color: var(--text-dim); }
+.memory-form select, .memory-form input {
+    min-height: 34px; box-sizing: border-box;
+    padding: 0.35rem 0.5rem;
+    background: var(--bg-card); color: var(--text);
+    border: 1px solid var(--border); border-radius: 6px; font: inherit;
+}
+.memory-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 4px; max-height: 220px; overflow-y: auto; }
+.memory-list li { display: flex; align-items: center; gap: 8px; padding: 6px 8px; border: 1px solid var(--border); border-radius: 6px; background: var(--bg-input); }
+.memory-kind { flex: none; font-size: 0.66rem; text-transform: uppercase; color: var(--accent); border: 1px solid var(--border); border-radius: 4px; padding: 1px 5px; }
+.memory-content { flex: 1; min-width: 0; font-size: 0.76rem; color: var(--text); overflow-wrap: anywhere; }
+.memory-list :focus-visible, .memory-form :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 </style>

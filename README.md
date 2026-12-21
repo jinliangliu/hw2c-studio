@@ -46,7 +46,7 @@ flowchart LR
 | **可视化配置** | LQFP64 封装预览、引脚冲突实时校验、时钟树 / PLL 编辑、Flash 双 Bank 分区 |
 | **任务编排** | FreeRTOS 任务 CRUD、全局事件任务分发器、状态机行为建模、HW↔SW 绑定图 |
 | **六层 YAML** | hardware / task / components / bind / params / pubsub 逐层编辑，Ctrl+S 下载、Ctrl+G 生成 |
-| **Luigi 助手** | 读工作区（引脚 / 外设 / 任务 / 校验 / 六层 YAML）答配置问题；可提出工作区配置改动（如「配置成番茄时钟」）、生成固件 / 下载 YAML / 编译 / 烧录；配置改动提交前经 hw2c 引擎 schema/交叉校验预检，可自行调用 `run_validation` / `run_build` 工具自检并自动修正（最多 2 轮），确认卡闸门后才执行，执行结果回传上下文，配置卡片支持「撤销本次配置」；支持 OpenAI 兼容大模型（含 DeepSeek 预设） |
+| **Luigi 助手** | 读工作区（引脚 / 外设 / 任务 / 校验 / 六层 YAML / 项目记忆 / 调试状态）答配置问题；可提出工作区配置改动、生成 / 编译 / 烧录固件；可调用 `parse_eda_source` 重新解析上传的 EDA 工程、`run_validation` / `run_build` 自检并自动修正、`get_debug_status` / `get_debug_logs` / `get_build_logs` / `capture_serial` 分析运行日志、`start_debug_session` / `debug_breakpoint` / `debug_control` 控制调试会话（均需确认卡）、`remember_project_fact` 写入持久项目记忆；确认卡闸门后才执行，配置卡片支持「撤销本次配置」；支持 OpenAI 兼容大模型（含 DeepSeek 预设） |
 | **插件市场** | 内置 hw2c examples 插件库（模块 / 驱动 / 业务分类），按需加载到工作区 |
 | **引擎检测** | hw2c 仓库、Python、ARM 工具链、pyOCD 状态巡检 + 安装引导 |
 | **嘉立创工程导入** | 直接上传 EasyEDA Pro `.epro2`，从原理图几何重建网表并生成硬件模型；Schematic 标签页提供 SVG 原理图预览（滚轮缩放、拖拽平移） |
@@ -129,6 +129,11 @@ scripts/deploy_backend.sh run        # 前台运行（供 systemd / docker 使�
 | POST·DELETE | `/api/debug/breakpoint` | 通过 GDB/MI 下断点 / 删除断点 |
 | GET | `/api/debug/session/{id}/status` | CPU 状态、PC 与断点命中 |
 | GET | `/api/debug/stream/{id}` | 调试日志与状态事件 SSE 流 |
+| POST | `/api/eda/sources` | 保存上传的 EDA 源文件（供 Luigi 重新解析） |
+| GET | `/api/eda/sources` | 列出已保存的 EDA 源文件 |
+| GET | `/api/workspaces/{id}/memory` | 读取工作区级持久项目记忆 |
+| POST | `/api/workspaces/{id}/memory` | 新增项目记忆条目 |
+| DELETE | `/api/workspaces/{id}/memory/{entry_id}` | 删除项目记忆条目 |
 | POST | `/api/import/probe` | 探测外网链接是否为 hw2c 工程文件（SSRF 防护） |
 | POST | `/api/import/url` | 确认后下载到临时目录并返回 YAML 层（需 confirm） |
 | GET | `/api/health` | 健康检查 + 引擎依赖状态 |

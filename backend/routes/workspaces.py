@@ -12,6 +12,7 @@ from typing import Any, Dict, Optional
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
+from services import project_memory_service as memory
 from services import workspace_service as ws
 from services.workspace_service import WorkspaceError
 
@@ -64,6 +65,42 @@ async def list_workspaces() -> Dict[str, Any]:
         return ws.list_workspaces()
     except WorkspaceError as exc:
         raise _fail(exc)
+
+
+class MemoryAdd(BaseModel):
+    content: str = Field(min_length=1, max_length=1200)
+    kind: str = "fact"
+    source: str = "user"
+
+
+def _require_workspace(ws_id: str) -> None:
+    if not ws.workspace_exists(ws_id):
+        raise HTTPException(status_code=404, detail={"code": "E_NOT_FOUND", "message": "workspace not found"})
+
+
+@router.get("/{ws_id}/memory")
+async def get_workspace_memory(ws_id: str) -> Dict[str, Any]:
+    _require_workspace(ws_id)
+    entries = memory.list_entries(ws_id)
+    return {"workspace_id": ws_id, "entries": entries, "count": len(entries)}
+
+
+@router.post("/{ws_id}/memory")
+async def add_workspace_memory(ws_id: str, req: MemoryAdd) -> Dict[str, Any]:
+    _require_workspace(ws_id)
+    try:
+        entry = memory.add_entry(ws_id, req.content, req.kind, req.source)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail={"code": "E_BAD_INPUT", "message": str(exc)}) from exc
+    return {"entry": entry}
+
+
+@router.delete("/{ws_id}/memory/{entry_id}")
+async def delete_workspace_memory(ws_id: str, entry_id: str) -> Dict[str, Any]:
+    _require_workspace(ws_id)
+    if not memory.delete_entry(ws_id, entry_id):
+        raise HTTPException(status_code=404, detail={"code": "E_NOT_FOUND", "message": "memory entry not found"})
+    return {"entry_id": entry_id, "status": "deleted"}
 
 
 @router.post("")

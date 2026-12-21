@@ -23,6 +23,17 @@ interface ProposalParams {
     notes?: string
     /** True when the backend preflighted the layers with the hw2c engine. */
     engine_checked?: boolean
+    /** Debug tool arguments. */
+    target?: string
+    firmware_path?: string
+    operation?: 'add' | 'remove'
+    address?: string
+    condition?: string
+    breakpoint_id?: string
+    action?: 'continue' | 'interrupt' | 'stop'
+    /** remember_project_fact arguments. */
+    content?: string
+    kind?: 'fact' | 'decision' | 'constraint' | 'note'
 }
 
 /** Result of applying an apply_config card; snapshotId enables undo. */
@@ -32,7 +43,7 @@ interface ApplyConfigResult {
 }
 
 interface Proposal {
-    action: 'generate_firmware' | 'download_yaml' | 'compile_project' | 'flash_firmware' | 'import_url' | 'apply_config'
+    action: 'generate_firmware' | 'download_yaml' | 'compile_project' | 'flash_firmware' | 'import_url' | 'apply_config' | 'debug_start' | 'debug_breakpoint' | 'debug_control' | 'remember_project_fact'
     label: string
     summary: string
     /** Action-specific arguments, e.g. { url } for import_url. */
@@ -178,6 +189,11 @@ const props = defineProps<{
     ) => Promise<string | ApplyConfigResult | void> | string | ApplyConfigResult | void
     /** Executed when the user clicks "撤销本次配置" on an applied card. */
     onUndoConfig?: (snapshotId: string) => Promise<string | void> | string | void
+    /** Debug tools: all actions still require this confirmation card. */
+    onDebugStart?: (target: string, firmwarePath?: string) => Promise<string | void> | string | void
+    onDebugBreakpoint?: (operation: 'add' | 'remove', address: string, condition?: string, breakpointId?: string) => Promise<string | void> | string | void
+    onDebugControl?: (action: 'continue' | 'interrupt' | 'stop') => Promise<string | void> | string | void
+    onRememberFact?: (content: string, kind: 'fact' | 'decision' | 'constraint' | 'note') => Promise<string | void> | string | void
 }>()
 
 // ---- State ----
@@ -1047,6 +1063,10 @@ const IMPACT_TEXT: Record<Proposal['action'], string> = {
     flash_firmware: '将通过 pyOCD 烧录上次编译产物到目标板，烧录后回读校验。',
     import_url: '将把该链接下载到后端临时目录，读取其中的 YAML 层并覆盖当前工作区同名层。',
     apply_config: '将覆盖工作区对应层 YAML 并重新加载模型。',
+    debug_start: '将启动本机 pyOCD gdbserver 并附着 GDB/MI；需 HW2C_ENABLE_FLASH=1 与显式确认。',
+    debug_breakpoint: '将修改当前调试会话的断点列表（真实 GDB 断点，需 MI 已连接）。',
+    debug_control: '将向当前调试会话下发继续、暂停或停止指令。',
+    remember_project_fact: '将把这条事实/决策保存到当前工作区，重启后仍可注入 Luigi 上下文。',
 }
 
 function impactOf(p: Proposal): string {
@@ -1107,6 +1127,35 @@ async function resolveProposal(msg: ChatMessage, action: 'confirm' | 'cancel') {
             } else {
                 msg.cardNote = '配置已应用到工作区。'
             }
+        } else if (msg.proposal.action === 'debug_start') {
+            if (!props.onDebugStart) throw new Error('调试会话功能未配置')
+            const target = msg.proposal.params?.target
+            if (!target) throw new Error('调试目标缺失')
+            const note = await props.onDebugStart(target, msg.proposal.params?.firmware_path)
+            msg.cardNote = typeof note === 'string' && note ? note : '调试会话已启动。'
+        } else if (msg.proposal.action === 'debug_breakpoint') {
+            if (!props.onDebugBreakpoint) throw new Error('断点功能未配置')
+            const params = msg.proposal.params || {}
+            const operation = params.operation || 'add'
+            const note = await props.onDebugBreakpoint(
+                operation,
+                params.address || '',
+                params.condition,
+                params.breakpoint_id,
+            )
+            msg.cardNote = typeof note === 'string' && note ? note : '断点操作已完成。'
+        } else if (msg.proposal.action === 'debug_control') {
+            if (!props.onDebugControl) throw new Error('调试控制功能未配置')
+            const action = msg.proposal.params?.action || 'continue'
+            const note = await props.onDebugControl(action)
+            msg.cardNote = typeof note === 'string' && note ? note : '调试控制已执行。'
+        } else if (msg.proposal.action === 'remember_project_fact') {
+            if (!props.onRememberFact) throw new Error('项目记忆功能未配置')
+            const content = msg.proposal.params?.content
+            if (!content) throw new Error('记忆内容缺失')
+            const kind = msg.proposal.params?.kind || 'fact'
+            const note = await props.onRememberFact(content, kind)
+            msg.cardNote = typeof note === 'string' && note ? note : '项目记忆已保存。'
         }
         msg.cardState = 'done'
     } catch (e: unknown) {

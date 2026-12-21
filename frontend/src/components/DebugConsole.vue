@@ -37,6 +37,7 @@ interface DebugStatus {
 
 interface SessionStart {
     session_id: string
+    target?: string
     status: string
     message: string
     port: number
@@ -55,8 +56,12 @@ interface LogLine {
     text: string
 }
 
-const props = defineProps<{ open: boolean }>()
-const emit = defineEmits<{ (e: 'close'): void }>()
+const props = defineProps<{ open: boolean; externalSession?: SessionStart | null }>()
+const emit = defineEmits<{
+    (e: 'close'): void
+    (e: 'session-change', session: SessionStart | null): void
+    (e: 'status-change', status: DebugStatus | null): void
+}>()
 
 class ApiError extends Error {
     readonly status: number
@@ -250,6 +255,7 @@ async function startSession() {
             }),
         })
         session.value = created
+        emit('session-change', created)
         logs.value = []
         pushLog(created.message, 'studio')
         await refreshStatus()
@@ -268,6 +274,7 @@ async function refreshStatus(silent = true) {
     try {
         const data = await api<DebugStatus>(`/api/debug/session/${encodeURIComponent(session.value.session_id)}/status`)
         status.value = data
+        emit('status-change', data)
         if (!logs.value.length && Array.isArray(data.log_tail)) {
             data.log_tail.forEach(line => pushLog(line, 'pyocd'))
         }
@@ -282,6 +289,8 @@ async function refreshStatus(silent = true) {
             stopPolling()
             session.value = null
             status.value = null
+            emit('session-change', null)
+            emit('status-change', null)
             reportError(error, '会话已失效')
         }
     }
@@ -364,6 +373,8 @@ async function stopSession() {
         stopPolling()
         session.value = null
         status.value = null
+        emit('session-change', null)
+        emit('status-change', null)
         streamState.value = 'idle'
         say('调试会话已停止。')
     } catch (error) {
@@ -432,6 +443,17 @@ watch(() => props.open, async open => {
         stopPolling()
     }
 })
+
+// A session started by Luigi arrives through props; adopt it and start streaming.
+watch(() => props.externalSession, async incoming => {
+    if (!incoming || incoming.session_id === session.value?.session_id) return
+    session.value = incoming
+    target.value = incoming.target || target.value
+    logs.value = []
+    await refreshStatus()
+    connectStream()
+    startPolling()
+}, { immediate: true })
 
 onUnmounted(() => {
     disconnectStream()
