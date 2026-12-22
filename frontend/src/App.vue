@@ -28,6 +28,7 @@ import LuigiPanel from './components/LuigiPanel.vue'
 import MarketplacePanel from './components/MarketplacePanel.vue'
 import WorkspacePanel from './components/WorkspacePanel.vue'
 import DebugConsole from './components/DebugConsole.vue'
+import FirmwareProjectEditor from './components/FirmwareProjectEditor.vue'
 import { validate, type PinAssignment } from './composables/ConstraintEngine'
 import { getMcuDocUrls } from './composables/useMcudoc'
 
@@ -51,6 +52,17 @@ const pubsubYamlRef     = ref('')
 const selectedPeriIdx = ref(-1)
 const generating    = ref(false)
 const genError      = ref('')
+/** Generated project zip held for the in-app project view (no auto-download). */
+const projectBlob        = ref<Blob | null>(null)
+/** Top-level view: config workspace vs. generated firmware project. */
+const activeView = ref<'config' | 'project'>('config')
+
+function openProjectView() {
+    activeView.value = 'project'
+}
+function openConfigView() {
+    activeView.value = 'config'
+}
 
 // ---- Engine health ----
 const engineHealth = ref<EngineHealth | null>(null)
@@ -413,14 +425,10 @@ async function handleGenerate() {
             paramsYamlRef.value,
             pubsubYamlRef.value,
         )
-        const url = URL.createObjectURL(blob)
-        const a = document.createElement('a')
-        a.href = url
-        a.download = 'hw2c_firmware.zip'
-        document.body.appendChild(a)
-        a.click()
-        document.body.removeChild(a)
-        URL.revokeObjectURL(url)
+        // Jump to the in-app firmware project view instead of auto-downloading.
+        // The project stays mounted there so it can be managed across tab switches.
+        projectBlob.value = blob
+        openProjectView()
     } catch (e: any) {
         genError.value = e.message || 'Generation failed'
     } finally {
@@ -788,8 +796,16 @@ async function luigiRememberFact(content: string, kind: ProjectMemoryEntry['kind
         <header class="header">
             <h1>HW2C Studio</h1>
             <span class="badge">BETA</span>
-            <span class="header-sub">Hardware-to-Code Visual Parser</span>
             <span class="header-spacer"></span>
+            <!-- Firmware project view button -->
+            <button
+                class="project-btn"
+                :class="{ active: activeView === 'project' }"
+                :title="activeView === 'project' ? '返回配置工作区' : '固件工程：查看源码、配置编译选项、导出'"
+                @click="activeView === 'project' ? openConfigView() : openProjectView()"
+            >
+                📦 工程<span v-if="projectBlob" class="project-dot" title="已有生成的工程" aria-label="已有生成的工程"></span>
+            </button>
             <!-- Debug button -->
             <button ref="debugBtnRef" class="debug-btn" @click="toggleDebugPanel" title="在线调试（需 HW2C_ENABLE_FLASH=1）">
                 🐛 Debug
@@ -829,6 +845,13 @@ async function luigiRememberFact(content: string, kind: ProjectMemoryEntry['kind
             </button>
             <span class="shortcuts-hint">Ctrl+S YAML &middot; Ctrl+G Generate</span>
         </header>
+
+        <!-- Persistent project hint (only on config view) -->
+        <div v-if="projectBlob && activeView === 'config'" class="project-resume-bar">
+            <span class="project-resume-dot" aria-hidden="true"></span>
+            <span>固件工程已保留，可随时返回查看源码、配置编译选项或导出。</span>
+            <button type="button" @click="openProjectView">返回工程 →</button>
+        </div>
 
         <!-- Generation error toast (visible from any tab) -->
         <div v-if="genError" class="gen-error gen-error-toast" role="alert">
@@ -886,8 +909,9 @@ cd hw2c && pip install -e .</code></pre>
             </div>
         </div>
 
-        <!-- Main: two-column layout -->
+        <!-- Main: config workspace OR firmware project view -->
         <main class="main">
+          <template v-if="activeView === 'config'">
             <!-- LEFT: upload + MCU + topology + peripherals -->
             <aside class="col-left">
                 <FileUpload
@@ -1179,6 +1203,19 @@ cd hw2c && pip install -e .</code></pre>
                     <p>Parsing netlist...</p>
                 </div>
             </div>
+          </template>
+
+          <!-- Firmware project view: persistent, managed across tab switches -->
+          <section v-show="activeView === 'project'" class="project-view">
+            <FirmwareProjectEditor
+                :blob="projectBlob"
+                :project-name="taskModel.project.name || 'firmware'"
+                :mcu="results?.mcu?.part || ''"
+                :active="activeView === 'project'"
+                @regenerate="handleGenerate"
+                @back="openConfigView"
+            />
+          </section>
         </main>
 
         <!-- Datasheet PDF viewer -->
@@ -1210,7 +1247,6 @@ cd hw2c && pip install -e .</code></pre>
 
 <style scoped>
 .app-shell { display: flex; flex-direction: column; min-height: 100vh; }
-.header-sub { font-size: 0.8rem; color: var(--text-dim); }
 .header-spacer { flex: 1; }
 
 /* ---- Engine status badge ---- */
@@ -1349,6 +1385,54 @@ cd hw2c && pip install -e .</code></pre>
     background: var(--bg-hover);
     border-color: var(--accent);
 }
+
+/* ---- Firmware project view button ---- */
+.project-btn {
+    position: relative;
+    padding: 0.3rem 0.8rem;
+    background: var(--bg-input);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    color: var(--text);
+    font-size: 0.8rem;
+    margin-right: 0.5rem;
+    cursor: pointer;
+    transition: all 0.2s;
+}
+.project-btn:hover { background: var(--bg-hover); border-color: var(--text-dim); }
+/* Active state: clear tint + bold label + underline, keeping Generate as the
+   only solid blue CTA. */
+.project-btn.active {
+    background: rgba(59, 130, 246, .22);
+    border-color: var(--accent); color: var(--accent);
+    font-weight: 700;
+    box-shadow: inset 0 -3px 0 var(--accent);
+}
+.project-dot {
+    position: absolute; top: 3px; right: 4px;
+    width: 6px; height: 6px; border-radius: 50%; background: var(--green);
+    border: 1px solid var(--bg-input);
+}
+
+/* ---- Persistent project hint ---- */
+.project-resume-bar {
+    display: flex; align-items: center; gap: 0.6rem;
+    padding: 0.45rem 1.5rem; font-size: 0.82rem;
+    background: rgba(59, 130, 246, .1);
+    border-bottom: 1px solid rgba(59, 130, 246, .3);
+    color: var(--text-dim);
+}
+.project-resume-bar span:nth-child(2) { flex: 1; }
+.project-resume-dot {
+    width: 7px; height: 7px; border-radius: 50%; background: var(--green); flex-shrink: 0;
+}
+.project-resume-bar button {
+    font: inherit; font-size: 0.8rem; cursor: pointer;
+    background: transparent; border: 1px solid var(--accent);
+    color: var(--accent); border-radius: 5px; padding: 0.25rem 0.7rem;
+}
+.project-resume-bar button:hover { background: rgba(59, 130, 246, .15); }
+.project-resume-bar button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 
 /* ---- Debug button (placeholder) ---- */
 .debug-btn {
@@ -1494,6 +1578,18 @@ cd hw2c && pip install -e .</code></pre>
 .main:has(.empty-state) {
     grid-template-columns: 1fr;
     place-items: center;
+}
+
+/* Firmware project view spans the full main area. */
+.project-view {
+    grid-column: 1 / -1;
+    min-width: 0;
+    min-height: 0;
+    height: 100%;
+    display: flex;
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    overflow: hidden;
 }
 
 .main:has(.loading-overlay) {

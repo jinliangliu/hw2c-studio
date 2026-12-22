@@ -150,7 +150,12 @@ function modelToYaml(model: TaskModel): string {
         })
     }
 
-    if (model.behavior && Object.keys(model.behavior).length > 0) {
+    // hw2c requires a declared behavior block to contain a real state machine.
+    // A behavior with only variables/types/events (no states/regions) is rejected
+    // by the engine validator ("behavior has neither 'states' nor 'regions'").
+    // Omit such empty shells instead of emitting a config that fails generation.
+    if (model.behavior
+        && (Array.isArray(model.behavior.states) || Array.isArray(model.behavior.regions))) {
         doc.behavior = model.behavior
     }
 

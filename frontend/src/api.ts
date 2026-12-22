@@ -1,4 +1,31 @@
 /** API client for HW2C Studio backend. */
+import { load, dump } from 'js-yaml'
+
+/**
+ * hw2c rejects a `behavior` block that declares no `states`/`regions`
+ * ("behavior has neither 'states' nor 'regions' defined"). Stale configs and
+ * state-machine edits that clear all states can leave such an empty shell.
+ * Strip it right before submission so generation does not fail on a
+ * semantically empty behavior. Any other YAML is passed through untouched
+ * (no re-serialization, comments preserved); syntax errors are left for the
+ * engine to report as-is.
+ */
+function stripEmptyBehavior(yamlText: string): string {
+    if (!yamlText || !yamlText.trim()) return yamlText
+    let doc: any
+    try {
+        doc = load(yamlText)
+    } catch {
+        return yamlText
+    }
+    if (!doc || typeof doc !== 'object' || Array.isArray(doc)) return yamlText
+    const bf = doc.behavior
+    if (!bf || typeof bf !== 'object' || Array.isArray(bf)) return yamlText
+    // Mirror the engine rule: presence of the key is enough, even if empty.
+    if ('states' in bf || 'regions' in bf) return yamlText
+    delete doc.behavior
+    return dump(doc, { indent: 2, sortKeys: false })
+}
 
 export interface ParseResponse {
     status: string
@@ -397,8 +424,8 @@ export async function generateFirmware(
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-            hardware_yaml: hardwareYaml,
-            task_yaml: taskYaml,
+            hardware_yaml: stripEmptyBehavior(hardwareYaml),
+            task_yaml: stripEmptyBehavior(taskYaml),
             components_yaml: componentsYaml,
             bind_yaml: bindYaml,
             params_yaml: paramsYaml,
@@ -451,8 +478,8 @@ export async function submitBuild(
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-            hardware_yaml: hardwareYaml,
-            task_yaml: taskYaml,
+            hardware_yaml: stripEmptyBehavior(hardwareYaml),
+            task_yaml: stripEmptyBehavior(taskYaml),
             components_yaml: componentsYaml,
             bind_yaml: bindYaml,
             params_yaml: paramsYaml,

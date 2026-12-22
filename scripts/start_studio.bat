@@ -125,6 +125,8 @@ set "PYTHONPATH="
 set "PYTHONHOME="
 set "PYTHONSTARTUP="
 set "HW2C_ROOT="
+REM Opt-in safety gate for flash + online-debug tools (default off).
+set "HW2C_ENABLE_FLASH=1"
 title HW2C Backend :%PORT%
 cd /d "%ROOT%\backend"
 "%ROOT%\backend\.venv\Scripts\python.exe" -m uvicorn app:app --host 0.0.0.0 --port %PORT% --workers 1 --log-level info --timeout-graceful-shutdown 10

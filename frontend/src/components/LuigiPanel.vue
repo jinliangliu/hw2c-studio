@@ -128,6 +128,15 @@ interface LuigiStats {
     lastContext: ContextStats | null
 }
 
+/** A concrete next step offered after a proposal finishes successfully. */
+interface FollowUp {
+    /** Guidance text explaining what to do next and why. */
+    text: string
+    /** Optional action button; omit for informational guidance only. */
+    action?: 'generate' | 'download'
+    label?: string
+}
+
 interface ChatMessage {
     id: number
     role: 'user' | 'assistant' | 'notice'
@@ -141,6 +150,9 @@ interface ChatMessage {
     /** Confirmation card state: null = pending, 'confirmed' | 'cancelled' | 'done' */
     cardState?: 'pending' | 'confirmed' | 'cancelled' | 'done' | 'error'
     cardNote?: string
+    /** Next-step guidance shown after an action completes (not just a status tag). */
+    followUp?: FollowUp
+    followUpBusy?: boolean
     /** Undo snapshot token returned by onApplyConfig (apply_config cards). */
     undoId?: string
     undone?: boolean
@@ -1090,14 +1102,19 @@ async function resolveProposal(msg: ChatMessage, action: 'confirm' | 'cancel') {
     try {
         if (msg.proposal.action === 'generate_firmware') {
             await props.onGenerate()
-            msg.cardNote = '固件已生成并开始下载。'
+            msg.cardNote = '固件工程已生成。'
+            msg.followUp = {
+                text: '工程已在编辑器中打开：可配置优化级别、宏定义等编译选项，确认后导出源码 ZIP。',
+            }
         } else if (msg.proposal.action === 'download_yaml') {
             await props.onDownloadYaml()
             msg.cardNote = 'hardware.yaml 已下载。'
+            msg.followUp = { text: '如需复核或继续编辑，可切换到 YAML 标签页查看六层配置。' }
         } else if (msg.proposal.action === 'compile_project') {
             if (props.onCompile) {
                 await props.onCompile()
                 msg.cardNote = '项目编译完成。'
+                msg.followUp = { text: '编译通过后可在调试控制台启动会话，或请求烧录到目标板。' }
             } else {
                 msg.cardNote = '编译功能未配置。'
             }
@@ -1105,6 +1122,7 @@ async function resolveProposal(msg: ChatMessage, action: 'confirm' | 'cancel') {
             if (props.onFlash) {
                 await props.onFlash()
                 msg.cardNote = '固件烧录完成。'
+                msg.followUp = { text: '烧录已回读校验。可在调试控制台附着会话查看运行日志。' }
             } else {
                 msg.cardNote = '烧录功能未配置。'
             }
@@ -1114,6 +1132,11 @@ async function resolveProposal(msg: ChatMessage, action: 'confirm' | 'cancel') {
             if (!props.onImportUrl) throw new Error('导入功能未配置')
             const note = await props.onImportUrl(url)
             msg.cardNote = typeof note === 'string' && note ? note : '工程已导入工作区。'
+            msg.followUp = {
+                text: '外部工程已载入工作区。建议先复核引脚/外设，再生成固件。',
+                action: 'generate',
+                label: '生成固件',
+            }
         } else if (msg.proposal.action === 'apply_config') {
             const layers = msg.proposal.params?.layers || {}
             if (!Object.keys(layers).length) throw new Error('没有可应用的配置层')
@@ -1127,12 +1150,18 @@ async function resolveProposal(msg: ChatMessage, action: 'confirm' | 'cancel') {
             } else {
                 msg.cardNote = '配置已应用到工作区。'
             }
+            msg.followUp = {
+                text: '配置已写入工作区并重载模型。生成固件后即可查看/导出更新后的工程源码。',
+                action: 'generate',
+                label: '生成固件',
+            }
         } else if (msg.proposal.action === 'debug_start') {
             if (!props.onDebugStart) throw new Error('调试会话功能未配置')
             const target = msg.proposal.params?.target
             if (!target) throw new Error('调试目标缺失')
             const note = await props.onDebugStart(target, msg.proposal.params?.firmware_path)
             msg.cardNote = typeof note === 'string' && note ? note : '调试会话已启动。'
+            msg.followUp = { text: '调试会话已附着，调试控制台已打开。现在可设置断点、单步执行或查看运行日志。' }
         } else if (msg.proposal.action === 'debug_breakpoint') {
             if (!props.onDebugBreakpoint) throw new Error('断点功能未配置')
             const params = msg.proposal.params || {}
@@ -1144,11 +1173,13 @@ async function resolveProposal(msg: ChatMessage, action: 'confirm' | 'cancel') {
                 params.breakpoint_id,
             )
             msg.cardNote = typeof note === 'string' && note ? note : '断点操作已完成。'
+            msg.followUp = { text: '断点已更新。继续执行后可在命中处查看调用栈与变量。' }
         } else if (msg.proposal.action === 'debug_control') {
             if (!props.onDebugControl) throw new Error('调试控制功能未配置')
             const action = msg.proposal.params?.action || 'continue'
             const note = await props.onDebugControl(action)
             msg.cardNote = typeof note === 'string' && note ? note : '调试控制已执行。'
+            msg.followUp = { text: '控制指令已下发。可在调试控制台查看目标当前状态与日志。' }
         } else if (msg.proposal.action === 'remember_project_fact') {
             if (!props.onRememberFact) throw new Error('项目记忆功能未配置')
             const content = msg.proposal.params?.content
@@ -1156,6 +1187,7 @@ async function resolveProposal(msg: ChatMessage, action: 'confirm' | 'cancel') {
             const kind = msg.proposal.params?.kind || 'fact'
             const note = await props.onRememberFact(content, kind)
             msg.cardNote = typeof note === 'string' && note ? note : '项目记忆已保存。'
+            msg.followUp = { text: '该信息已持久保存，后续会话会持续注入 Luigi 上下文。' }
         }
         msg.cardState = 'done'
     } catch (e: unknown) {
@@ -1166,6 +1198,24 @@ async function resolveProposal(msg: ChatMessage, action: 'confirm' | 'cancel') {
     }
 }
 
+/** Run the next-step action offered by a completed card. */
+async function runFollowUp(msg: ChatMessage) {
+    const fu = msg.followUp
+    if (!fu?.action || msg.followUpBusy) return
+    msg.followUpBusy = true
+    try {
+        if (fu.action === 'generate') await props.onGenerate()
+        else if (fu.action === 'download') await props.onDownloadYaml()
+        // Mark the guidance as consumed so it is not offered twice.
+        msg.followUp = { ...fu, action: undefined }
+    } catch (e: unknown) {
+        const text = e instanceof Error ? e.message : String(e)
+        addNotice(`后续操作失败：${text}`, 'err')
+    } finally {
+        msg.followUpBusy = false
+    }
+}
+
 /** Undo a previously applied configuration snapshot from its confirmation card. */
 async function undoFromCard(msg: ChatMessage) {
     if (!msg.undoId || !props.onUndoConfig) return
@@ -1173,6 +1223,12 @@ async function undoFromCard(msg: ChatMessage) {
         const note = await props.onUndoConfig(msg.undoId)
         msg.undone = true
         msg.cardNote = typeof note === 'string' && note ? note : '已撤销本次配置。'
+        // Keep the assistant bubble in sync with the card — otherwise the
+        // message says "已提交配置" while the card says "已撤销".
+        msg.text = msg.text
+            .replace(/已提交配置/g, '已撤销配置')
+            .replace(/配置已应用/g, '配置已撤销')
+        msg.followUp = undefined // guidance to generate is invalid once config is undone
         addNotice('已撤销本次配置，工作区已恢复', 'ok')
     } catch (e: unknown) {
         const text = e instanceof Error ? e.message : String(e)
@@ -1918,6 +1974,7 @@ defineExpose({ open: openPanel, close: closePanel })
                         <div class="c-title">
                             <template v-if="msg.cardState === 'pending'">待确认 · {{ msg.proposal.label }}</template>
                             <template v-else-if="msg.cardState === 'cancelled'">已取消 · {{ msg.proposal.label }}</template>
+                            <template v-else-if="msg.cardState === 'done' && msg.undone">已撤销 · {{ msg.proposal.label }}</template>
                             <template v-else-if="msg.cardState === 'done'">已执行 · {{ msg.proposal.label }}</template>
                             <template v-else-if="msg.cardState === 'error'">执行失败 · {{ msg.proposal.label }}</template>
                             <template v-else>{{ msg.proposal.label }}</template>
@@ -1934,10 +1991,9 @@ defineExpose({ open: openPanel, close: closePanel })
                             </div>
                         </template>
                         <div v-else class="c-result">
-                            <span v-if="msg.undone" class="state-tag cancelled">已撤销</span>
-                            <span v-else-if="msg.cardState === 'cancelled'" class="state-tag cancelled">已取消</span>
-                            <span v-else-if="msg.cardState === 'done'" class="state-tag done">已执行</span>
-                            <span v-else-if="msg.cardState === 'error'" class="state-tag error">执行失败</span>
+                            <!-- Title already carries the state; the tag only adds value
+                                 for the undone case (neutral, not success green). -->
+                            <span v-if="msg.undone" class="state-tag undone">已撤销</span>
                             <span v-if="msg.cardNote" class="c-note">{{ msg.cardNote }}</span>
                             <button
                                 v-if="msg.proposal.action === 'apply_config' && msg.undoId && msg.cardState === 'done' && !msg.undone"
@@ -1945,6 +2001,24 @@ defineExpose({ open: openPanel, close: closePanel })
                                 type="button"
                                 @click="undoFromCard(msg)"
                             >撤销本次配置</button>
+                            <!-- Next-step guidance: a concrete, actionable prompt instead of
+                                 a bare status tag. Hidden once undone/cancelled. -->
+                            <div
+                                v-if="msg.cardState === 'done' && !msg.undone && msg.followUp"
+                                class="c-next"
+                            >
+                                <div class="c-next-text">
+                                    <span class="c-next-badge">下一步</span>
+                                    <span>{{ msg.followUp.text }}</span>
+                                </div>
+                                <button
+                                    v-if="msg.followUp.action && msg.followUp.label"
+                                    class="btn-next"
+                                    type="button"
+                                    :disabled="msg.followUpBusy"
+                                    @click="runFollowUp(msg)"
+                                >{{ msg.followUpBusy ? '处理中…' : msg.followUp.label }}</button>
+                            </div>
                         </div>
                     </div>
                 </template>
@@ -2799,8 +2873,37 @@ defineExpose({ open: openPanel, close: closePanel })
 .state-tag.cancelled { background: rgba(136, 153, 170, .15); color: var(--text-dim); }
 .state-tag.done { background: rgba(16, 185, 129, .15); color: var(--green); }
 .state-tag.error { background: rgba(239, 68, 68, .15); color: var(--red); }
+.state-tag.undone { background: rgba(136, 153, 170, .15); color: var(--text-dim); }
 .c-note { font-size: 11.5px; color: var(--text-dim); }
 .undo-btn { height: 22px; padding: 0 8px; font-size: 11px; }
+/* Next-step guidance after a completed action */
+.c-next {
+    flex-basis: 100%;
+    display: flex; align-items: center; justify-content: space-between; gap: 10px;
+    margin-top: 10px; padding: 9px 11px;
+    background: rgba(59, 130, 246, .1);
+    border: 1px solid rgba(59, 130, 246, .32);
+    border-left: 3px solid var(--accent);
+    border-radius: 6px;
+}
+.c-next-text {
+    display: flex; align-items: center; gap: 8px;
+    font-size: 11.5px; line-height: 1.5; color: var(--text);
+}
+.c-next-badge {
+    flex-shrink: 0; font-size: 10.5px; font-weight: 700; letter-spacing: .02em;
+    color: #fff; background: var(--accent);
+    padding: 2px 7px; border-radius: 4px;
+}
+.btn-next {
+    flex-shrink: 0; padding: 5px 12px; border: 0; border-radius: 6px;
+    background: var(--accent); color: #fff;
+    font-size: 11.5px; font-weight: 600; cursor: pointer;
+    transition: background .15s;
+}
+.btn-next:hover:not(:disabled) { background: var(--accent-hover); }
+.btn-next:disabled { opacity: .5; cursor: not-allowed; }
+.btn-next:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 
 /* ---- Composer: one card, input + buttons share one border ---- */
 .luigi-foot {
