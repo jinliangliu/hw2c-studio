@@ -159,7 +159,7 @@ export function luigiDialog(state) {
   return `
 <div class="dialog-bubble user"><div class="who">你</div>把这块 STM32 板子配置成番茄时钟：25 分钟专注、5 分钟短休、4 轮后 15 分钟长休，KEY1 启停、KEY2 复位、WKUP 跳过阶段。</div>
 <div class="dialog-bubble bot"><div class="who">Luigi</div>已读取工作区：PC0=LED，PA0 / PD4 / PD5 可用作 EXTI 按键。校验通过（5 个覆盖层 + hardware 合并，0 issue）。提交配置：</div>
-<div class="dialog-card">
+<div class="dialog-card ${confirmed && !cancelled ? 'done' : ''}">
   ${header}
   ${action}
 </div>`

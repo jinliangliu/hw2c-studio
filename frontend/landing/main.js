@@ -67,7 +67,10 @@ flowSteps.forEach(step => step.addEventListener('click', () => selectStep(Number
 selectStep(0)
 
 /* --- pomodoro interactive demo --- */
-createPomodoroDemo({ stage })
+createPomodoroDemo({
+  stage,
+  onPhaseChange: (phaseKey) => stage.setPomodoroPhase?.(phaseKey),
+})
 
 /* --- global motion toggle (WCAG 2.2.2 pause control) --- */
 const motionToggle = document.getElementById('motion-toggle')
@@ -91,9 +94,11 @@ applyMotionState()
 /* --- mobile nav --- */
 const navToggle = document.getElementById('nav-toggle')
 const mobileNav = document.getElementById('topnav-mobile')
+const mobileBackdrop = document.getElementById('mobile-backdrop')
 function closeMobileNav() {
   if (!mobileNav) return
   mobileNav.hidden = true
+  if (mobileBackdrop) mobileBackdrop.hidden = true
   navToggle?.setAttribute('aria-expanded', 'false')
   navToggle?.setAttribute('aria-label', '展开菜单')
   navToggle.textContent = '☰'
@@ -101,10 +106,12 @@ function closeMobileNav() {
 navToggle?.addEventListener('click', () => {
   const open = mobileNav.hidden
   mobileNav.hidden = !open
+  if (mobileBackdrop) mobileBackdrop.hidden = !open
   navToggle.setAttribute('aria-expanded', String(open))
   navToggle.setAttribute('aria-label', open ? '收起菜单' : '展开菜单')
   navToggle.textContent = open ? '×' : '☰'
 })
+mobileBackdrop?.addEventListener('click', closeMobileNav)
 document.addEventListener('click', (e) => {
   if (!mobileNav || mobileNav.hidden) return
   if (!mobileNav.contains(e.target) && !navToggle?.contains(e.target)) closeMobileNav()
