@@ -6,9 +6,9 @@
     <meta name="description" content="HW2C Studio — 从 EDA 网表与六层 YAML 到可编译 STM32 固件工程的可视化工作台，内置 Luigi 智能体与在线调试。" />
     <title>HW2C Studio — 从硬件描述到可编译固件</title>
     <link rel="icon" type="image/svg+xml" href="/hw2c-studio/favicon.svg" />
-    <script type="module" crossorigin src="/hw2c-studio/assets/main-DMATqxSU.js"></script>
-    <link rel="modulepreload" crossorigin href="/hw2c-studio/assets/three.module-C7Gy81zl.js">
-    <link rel="stylesheet" crossorigin href="/hw2c-studio/assets/main-BX8_kbyW.css">
+    <script type="module" crossorigin src="/hw2c-studio/assets/main-C6pu8tJM.js"></script>
+    <link rel="modulepreload" crossorigin href="/hw2c-studio/assets/three.module-B67XWF92.js">
+    <link rel="stylesheet" crossorigin href="/hw2c-studio/assets/main-DtbCsvUO.css">
   </head>
   <body>
     <!-- Fixed 3D stage: driven by scroll phase & interaction -->
@@ -46,6 +46,7 @@
       <a href="#project">工程视图</a>
       <a class="mobile-cta" href="./studio.html">打开工作台 →</a>
     </nav>
+    <div id="mobile-backdrop" class="mobile-backdrop" hidden></div>
     <div id="webgl-notice" class="webgl-notice" role="status" hidden>
       当前浏览器未启用 WebGL，已切换为静态背景；页面全部内容与交互仍可正常使用。
     </div>
@@ -67,7 +68,7 @@
             </div>
             <div class="hero-stats" aria-label="项目关键指标">
               <div><b>6</b><span>层 YAML 契约</span></div>
-              <div><b>LQFP64</b><span>引脚可视化与冲突校验</span></div>
+              <div><b>LQFP64</b><span>引脚可视化与校验</span></div>
               <div><b>100%</b><span>本地引擎与工具链</span></div>
             </div>
           </div>
@@ -232,6 +233,16 @@
               </div>
             </div>
 
+            <!-- Layer tabs live above the grid so they are visible on first screen -->
+            <div class="tab-row" role="tablist" aria-label="六层配置">
+              <button class="tab active" type="button" role="tab" data-layer="luigi" aria-selected="true">Luigi 对话</button>
+              <button class="tab" type="button" role="tab" data-layer="task" aria-selected="false">task</button>
+              <button class="tab" type="button" role="tab" data-layer="components" aria-selected="false">components</button>
+              <button class="tab" type="button" role="tab" data-layer="bind" aria-selected="false">bind</button>
+              <button class="tab" type="button" role="tab" data-layer="params" aria-selected="false">params</button>
+              <button class="tab" type="button" role="tab" data-layer="pubsub" aria-selected="false">pubsub</button>
+            </div>
+
             <div class="demo-grid">
               <!-- Left: interactive device -->
               <div class="device-panel">
@@ -262,14 +273,6 @@
 
               <!-- Right: live contract + Luigi -->
               <div class="contract-panel">
-                <div class="tab-row" role="tablist" aria-label="六层配置">
-                  <button class="tab active" type="button" role="tab" data-layer="luigi" aria-selected="true">Luigi 对话</button>
-                  <button class="tab" type="button" role="tab" data-layer="task" aria-selected="false">task</button>
-                  <button class="tab" type="button" role="tab" data-layer="components" aria-selected="false">components</button>
-                  <button class="tab" type="button" role="tab" data-layer="bind" aria-selected="false">bind</button>
-                  <button class="tab" type="button" role="tab" data-layer="params" aria-selected="false">params</button>
-                  <button class="tab" type="button" role="tab" data-layer="pubsub" aria-selected="false">pubsub</button>
-                </div>
                 <div class="contract-body" id="contract-body"></div>
               </div>
             </div>
