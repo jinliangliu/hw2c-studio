@@ -1,14 +1,364 @@
 <!doctype html>
-<html lang="en">
+<html lang="zh-CN">
   <head>
     <meta charset="UTF-8" />
-    <link rel="icon" type="image/svg+xml" href="/hw2c-studio/favicon.svg" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>HW2C Studio</title>
-    <script type="module" crossorigin src="/hw2c-studio/assets/index-DVqMqIjB.js"></script>
-    <link rel="stylesheet" crossorigin href="/hw2c-studio/assets/index-C4hr5HBQ.css">
+    <meta name="description" content="HW2C Studio — 从 EDA 网表与六层 YAML 到可编译 STM32 固件工程的可视化工作台，内置 Luigi 智能体与在线调试。" />
+    <title>HW2C Studio — 从硬件描述到可编译固件</title>
+    <link rel="icon" type="image/svg+xml" href="/hw2c-studio/favicon.svg" />
+    <script type="module" crossorigin src="/hw2c-studio/assets/main-DMATqxSU.js"></script>
+    <link rel="modulepreload" crossorigin href="/hw2c-studio/assets/three.module-C7Gy81zl.js">
+    <link rel="stylesheet" crossorigin href="/hw2c-studio/assets/main-BX8_kbyW.css">
   </head>
   <body>
-    <div id="app"></div>
+    <!-- Fixed 3D stage: driven by scroll phase & interaction -->
+    <canvas id="stage" aria-hidden="true"></canvas>
+    <div id="stage-fallback" class="stage-fallback" aria-hidden="true"></div>
+    <div class="stage-vignette" aria-hidden="true"></div>
+
+    <!-- Top navigation -->
+    <header class="topbar" id="topbar">
+      <a class="brand" href="#top" aria-label="HW2C Studio 首页">
+        <span class="brand-mark" aria-hidden="true"><i></i><i></i><i></i><i></i></span>
+        <span class="brand-text">HW2C <b>Studio</b></span>
+        <span class="brand-tag">BETA</span>
+      </a>
+      <nav class="topnav" aria-label="主导航">
+        <a href="#positioning">定位</a>
+        <a href="#features">核心功能</a>
+        <a href="#flow">交互流程</a>
+        <a href="#pomodoro">番茄时钟</a>
+        <a href="#project">工程视图</a>
+      </nav>
+      <div class="topbar-actions">
+        <button id="motion-toggle" class="motion-btn" type="button" aria-label="暂停 3D 动效" title="暂停 / 恢复 3D 动效">
+          <span class="pause-glyph" aria-hidden="true">❚❚</span><span class="motion-label">3D 动效</span>
+        </button>
+        <a class="btn btn-primary btn-sm topbar-studio" href="./studio.html">打开工作台 →</a>
+        <button id="nav-toggle" class="icon-btn nav-toggle" type="button" aria-label="展开菜单" aria-expanded="false" aria-controls="topnav-mobile">☰</button>
+      </div>
+    </header>
+    <nav id="topnav-mobile" class="mobile-nav" aria-label="移动端导航" hidden>
+      <a href="#positioning">定位</a>
+      <a href="#features">核心功能</a>
+      <a href="#flow">交互流程</a>
+      <a href="#pomodoro">番茄时钟</a>
+      <a href="#project">工程视图</a>
+      <a class="mobile-cta" href="./studio.html">打开工作台 →</a>
+    </nav>
+    <div id="webgl-notice" class="webgl-notice" role="status" hidden>
+      当前浏览器未启用 WebGL，已切换为静态背景；页面全部内容与交互仍可正常使用。
+    </div>
+
+    <main>
+      <!-- HERO -->
+      <section id="top" class="hero section" data-phase="hero">
+        <div class="wrap hero-grid">
+          <div class="hero-copy reveal">
+            <div class="eyebrow"><span class="pulse"></span> Hardware-to-Code · STM32 固件工程工作台</div>
+            <h1>从<span class="grad">硬件描述</span><br />到<span class="grad">可编译固件</span></h1>
+            <p class="hero-lead">
+              上传嘉立创 EDA 工程或网表，可视化编排引脚、时钟、FreeRTOS 任务与软硬绑定；
+              由 Luigi 智能体协助自检与配置，一键生成完整 CMake 固件工程，并在应用内持续管理源码与编译选项。
+            </p>
+            <div class="hero-cta">
+              <a class="btn btn-primary" href="#pomodoro">观看番茄时钟演示 <span aria-hidden="true">→</span></a>
+              <a class="btn btn-ghost" href="./studio.html">进入工作台</a>
+            </div>
+            <div class="hero-stats" aria-label="项目关键指标">
+              <div><b>6</b><span>层 YAML 契约</span></div>
+              <div><b>LQFP64</b><span>引脚可视化与冲突校验</span></div>
+              <div><b>100%</b><span>本地引擎与工具链</span></div>
+            </div>
+          </div>
+          <div class="hero-visual" aria-hidden="true">
+            <div class="chip-callout callout-1"><span class="dot"></span>六层 YAML 合并校验</div>
+            <div class="chip-callout callout-2"><span class="dot"></span>FreeRTOS 任务调度</div>
+            <div class="chip-callout callout-3"><span class="dot"></span>Luigi 确认卡闸门</div>
+          </div>
+        </div>
+        <div class="wrap"><div class="scroll-hint" aria-hidden="true"><span></span>向下滚动探索</div></div>
+      </section>
+
+      <!-- POSITIONING -->
+      <section id="positioning" class="section" data-phase="positioning">
+        <div class="wrap">
+          <div class="section-head reveal">
+            <div class="kicker">01 / 项目定位</div>
+            <h2>把硬件设计意图，<span class="grad">编译成确定性代码</span></h2>
+            <p>HW2C Studio 不是代码生成器玩具，而是一条可复核、可追溯、可自检的工程链路。</p>
+          </div>
+          <div class="triad">
+            <article class="glass-card reveal">
+              <div class="card-num">01</div>
+              <h3>设计真源</h3>
+              <p>EDA 网表 / BOM / 嘉立创 <code>.epro2</code> 原理图，解析为 MCU、引脚、外设与拓扑；精确性始终留在原始源。</p>
+              <div class="card-foot">parser → 六层 YAML</div>
+            </article>
+            <article class="glass-card reveal">
+              <div class="card-num">02</div>
+              <h3>可视化契约</h3>
+              <p><code>hardware / task / components / bind / params / pubsub</code> 六层分离，图形编辑与文本编辑双向同步，引擎权威校验。</p>
+              <div class="card-foot">图形 ⇄ YAML 双向同步</div>
+            </article>
+            <article class="glass-card reveal">
+              <div class="card-num">03</div>
+              <h3>可编译产物</h3>
+              <p>生成 CMake + ARM GCC + Ninja 完整源码工程，可配置优化级别、宏定义与链接脚本，导出 ZIP 或进入编译 / 烧录 / 调试。</p>
+              <div class="card-foot">generator → .elf / .bin</div>
+            </article>
+          </div>
+        </div>
+      </section>
+
+      <!-- FEATURES -->
+      <section id="features" class="section" data-phase="features">
+        <div class="wrap">
+          <div class="section-head reveal">
+            <div class="kicker">02 / 核心功能</div>
+            <h2>覆盖从<span class="grad">引脚到调试</span>的完整闭环</h2>
+            <p>点击任一能力，背景 3D 场景会切换到对应的工程视角与强调色。</p>
+            <div class="focus-badge" id="focus-badge" aria-live="polite">当前视角：芯片总览</div>
+          </div>
+          <div class="feature-grid">
+            <button class="feature-card reveal" type="button" data-focus="pins">
+              <span class="f-icon">⌗</span>
+              <h3>可视化硬件配置</h3>
+              <p>LQFP64 封装、引脚复用冲突实时校验、时钟树 / PLL 与 Flash 双 Bank 分区。</p>
+              <span class="f-tag">hardware.yaml</span>
+            </button>
+            <button class="feature-card reveal" type="button" data-focus="tasks">
+              <span class="f-icon">⧉</span>
+              <h3>任务与状态机编排</h3>
+              <p>FreeRTOS 任务 CRUD、事件分发器、行为状态机与 HW↔SW 绑定图。</p>
+              <span class="f-tag">task / bind</span>
+            </button>
+            <button class="feature-card reveal" type="button" data-focus="luigi">
+              <span class="f-icon">✦</span>
+              <h3>Luigi 智能体</h3>
+              <p>读懂工作区与EDA源；调用校验、自检修复、重新解析、日志分析；所有写操作经确认卡闸门且可撤销。</p>
+              <span class="f-tag">确认卡 + 工具调用</span>
+            </button>
+            <button class="feature-card reveal" type="button" data-focus="project">
+              <span class="f-icon">▤</span>
+              <h3>固件工程视图</h3>
+              <p>Generate 后进入应用内一级视图：文件树、代码预览、编译选项配置与源码 ZIP 导出，切换标签不丢失。</p>
+              <span class="f-tag">CMake / Ninja</span>
+            </button>
+            <button class="feature-card reveal" type="button" data-focus="eda">
+              <span class="f-icon">◈</span>
+              <h3>嘉立创工程直读</h3>
+              <p>直接上传 <code>.epro2</code>，从原理图几何重建网表并生成 SVG 预览（缩放 / 平移）。</p>
+              <span class="f-tag">.epro2 / .enet</span>
+            </button>
+            <button class="feature-card reveal" type="button" data-focus="debug">
+              <span class="f-icon">▷</span>
+              <h3>编译 · 烧录 · 在线调试</h3>
+              <p>pyOCD GDB server + GDB/MI：断点、运行控制、PC 与 SSE 日志；烧录前回读对拍。</p>
+              <span class="f-tag">HW2C_ENABLE_FLASH=1</span>
+            </button>
+          </div>
+        </div>
+      </section>
+
+      <!-- FLOW -->
+      <section id="flow" class="section" data-phase="flow">
+        <div class="wrap">
+          <div class="section-head reveal">
+            <div class="kicker">03 / 完整交互流程</div>
+            <h2>六步走完<span class="grad">一条可追溯链路</span></h2>
+            <p>以番茄时钟为例：从一句话需求到可导出的 STM32 固件工程。点击任一步骤查看对应契约。</p>
+          </div>
+          <div class="flow-layout">
+            <ol class="flow-steps" id="flow-steps">
+              <li class="flow-step active reveal" data-step="0">
+                <div class="step-idx">01</div>
+                <div><h3>输入硬件或意图</h3><p>上传 EDA 工程 / 网表+BOM，或直接对 Luigi 说「把它配置成番茄时钟」。</p></div>
+              </li>
+              <li class="flow-step reveal" data-step="1">
+                <div class="step-idx">02</div>
+                <div><h3>可视化编排</h3><p>核对引脚复用与冲突，配置时钟、FreeRTOS 任务与状态机，绑定按键中断到任务。</p></div>
+              </li>
+              <li class="flow-step reveal" data-step="2">
+                <div class="step-idx">03</div>
+                <div><h3>Luigi 自检与确认</h3><p>引擎校验六层合并结果，生成配置提案；用户核对影响范围后确认，可一键撤销。</p></div>
+              </li>
+              <li class="flow-step reveal" data-step="3">
+                <div class="step-idx">04</div>
+                <div><h3>生成固件工程</h3><p>Ctrl+G / Generate 调用内联 hw2c 引擎，产出完整 CMake 源码工程。</p></div>
+              </li>
+              <li class="flow-step reveal" data-step="4">
+                <div class="step-idx">05</div>
+                <div><h3>工程视图配置</h3><p>跳转固件工程视图：浏览源码、调整 -O/-g、宏定义与链接脚本，导出 ZIP。</p></div>
+              </li>
+              <li class="flow-step reveal" data-step="5">
+                <div class="step-idx">06</div>
+                <div><h3>编译 · 烧录 · 调试</h3><p>异步构建与产物清单，dry-run 烧录计划、回读校验，附着 GDB/MI 查看运行日志。</p></div>
+              </li>
+            </ol>
+            <div class="flow-console glass-card reveal" id="flow-console">
+              <div class="console-head">
+                <span class="console-dots"><i></i><i></i><i></i></span>
+                <span id="flow-console-title">STEP 01 · 输入意图</span>
+              </div>
+              <pre id="flow-console-code"></pre>
+              <div class="console-foot" id="flow-console-note"></div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- POMODORO DEMO -->
+      <section id="pomodoro" class="section" data-phase="pomodoro">
+        <div class="wrap">
+          <div class="section-head reveal">
+            <div class="kicker">04 / 番茄时钟 · 全过程演示</div>
+            <h2>一句话需求，<span class="grad">落成一套可运行的固件契约</span></h2>
+            <p>下方为真实交互模拟器：按键、倒计时、YAML 层与 Luigi 确认卡实时联动，3D 芯片同步显示信号流。</p>
+          </div>
+
+          <div class="demo-shell glass-card reveal">
+            <div class="demo-bar">
+              <div class="demo-bar-title"><span class="live-dot"></span> STM32 番茄时钟 · 交互式演示</div>
+              <div class="demo-controls">
+                <label class="speed-pick">演示速度
+                  <select id="demo-speed" aria-label="演示速度">
+                    <option value="60" selected>60×（1 秒 = 1 分钟）</option>
+                    <option value="240">240×（快速演示）</option>
+                    <option value="1">1×（真实时间）</option>
+                  </select>
+                </label>
+                <button id="demo-pause" class="btn btn-sm btn-ghost" type="button">暂停演示</button>
+              </div>
+            </div>
+
+            <div class="demo-grid">
+              <!-- Left: interactive device -->
+              <div class="device-panel">
+                <div class="timer-ring" id="timer-ring">
+                  <svg viewBox="0 0 220 220" aria-hidden="true">
+                    <circle class="ring-bg" cx="110" cy="110" r="96"></circle>
+                    <circle class="ring-fg" id="ring-progress" cx="110" cy="110" r="96"></circle>
+                  </svg>
+                  <div class="timer-readout">
+                    <div class="timer-phase" id="timer-phase">专注</div>
+                    <div class="timer-time" id="timer-time">25:00</div>
+                    <div class="timer-cycle" id="timer-cycle">第 1 / 4 轮</div>
+                  </div>
+                </div>
+                <div class="device-keys" role="group" aria-label="番茄时钟按键">
+                  <button class="hw-key" type="button" data-key="KEY1">
+                    <kbd>KEY1</kbd><span>PA0 · 启停</span>
+                  </button>
+                  <button class="hw-key" type="button" data-key="KEY2">
+                    <kbd>KEY2</kbd><span>PD4 · 复位</span>
+                  </button>
+                  <button class="hw-key" type="button" data-key="WKUP">
+                    <kbd>WKUP</kbd><span>PD5 · 跳过阶段</span>
+                  </button>
+                </div>
+                <div class="signal-log" id="signal-log" aria-live="polite"></div>
+              </div>
+
+              <!-- Right: live contract + Luigi -->
+              <div class="contract-panel">
+                <div class="tab-row" role="tablist" aria-label="六层配置">
+                  <button class="tab active" type="button" role="tab" data-layer="luigi" aria-selected="true">Luigi 对话</button>
+                  <button class="tab" type="button" role="tab" data-layer="task" aria-selected="false">task</button>
+                  <button class="tab" type="button" role="tab" data-layer="components" aria-selected="false">components</button>
+                  <button class="tab" type="button" role="tab" data-layer="bind" aria-selected="false">bind</button>
+                  <button class="tab" type="button" role="tab" data-layer="params" aria-selected="false">params</button>
+                  <button class="tab" type="button" role="tab" data-layer="pubsub" aria-selected="false">pubsub</button>
+                </div>
+                <div class="contract-body" id="contract-body"></div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- PROJECT VIEW -->
+      <section id="project" class="section" data-phase="project">
+        <div class="wrap">
+          <div class="section-head reveal">
+            <div class="kicker">05 / 固件代码工程</div>
+            <h2>生成不是终点，<span class="grad">工程可持续管理</span></h2>
+            <p>Generate 后直接跳转应用内工程视图，而非弹出即逝的下载框。</p>
+          </div>
+          <div class="project-preview glass-card reveal">
+            <div class="preview-bar">
+              <span class="console-dots"><i></i><i></i><i></i></span>
+              <span>固件工程 · pomodoro · STM32G0B1RET6 · 48 文件</span>
+              <span class="preview-actions"><span>← 返回配置</span><span>↻ 重新生成</span><b>导出工程 ZIP</b></span>
+            </div>
+            <div class="preview-grid">
+              <div class="pv-tree">
+                <div class="pv-label">工程文件 · 48</div>
+                <div class="pv-item active">▾ src</div>
+                <div class="pv-item sub sel">main.c</div>
+                <div class="pv-item sub">pomodoro.c</div>
+                <div class="pv-item sub">event_mgr.c</div>
+                <div class="pv-item">▾ config</div>
+                <div class="pv-item">▾ linker</div>
+                <div class="pv-item">CMakeLists.txt</div>
+                <div class="pv-item">toolchain.cmake</div>
+              </div>
+              <div class="pv-code">
+                <div class="pv-label">src/main.c <em>只读预览</em></div>
+                <pre><code><span class="c-k">int</span> main(<span class="c-k">void</span>) {
+  hw2c_init();
+  <span class="c-c">/* FreeRTOS: pomodoro_task (prio 5, stack 1024) */</span>
+  event_task_start();
+  <span class="c-k">for</span> (;;) {
+    vTaskDelay(pdMS_TO_TICKS(<span class="c-n">500</span>));
+    telemetry_snapshot();
+  }
+}</code></pre>
+              </div>
+              <div class="pv-opt">
+                <div class="pv-label">编译选项 <em class="dirty">●</em></div>
+                <div class="pv-group">Project
+                  <div><span>工具链</span><b>ARM GCC / Ninja</b></div>
+                  <div><span>芯片</span><b>STM32G0B1RET6</b></div>
+                </div>
+                <div class="pv-group">Optimization &amp; Debug
+                  <div><span>优化级别</span><b>-Og → -O2</b></div>
+                  <div><span>调试信息</span><b>-g3</b></div>
+                </div>
+                <div class="pv-group">Linking
+                  <div><span>浮点 printf</span><b>ON</b></div>
+                  <div><span>段回收</span><b>ON</b></div>
+                </div>
+                <div class="pv-group">Preprocessor Definitions
+                  <div><span>宏定义</span><b>USE_HAL_DRIVER</b></div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- CTA -->
+      <section class="section closing" data-phase="hero">
+        <div class="wrap closing-inner reveal">
+          <h2>准备好把下一块板子<span class="grad">变成固件</span>了吗？</h2>
+          <p>克隆仓库后双击 Windows 一键启动脚本，或使用部署脚本启动本地服务。</p>
+          <div class="hero-cta">
+            <a class="btn btn-primary" href="./studio.html">打开 HW2C Studio <span aria-hidden="true">→</span></a>
+            <a class="btn btn-ghost" href="https://github.com/jinliangliu/hw2c-studio">查看源码</a>
+          </div>
+          <pre class="quickstart"><code>git clone https://github.com/jinliangliu/hw2c-studio.git
+cd hw2c-studio &amp;&amp; scripts\start_studio.bat</code></pre>
+        </div>
+      </section>
+    </main>
+
+    <footer class="footer">
+      <div class="wrap footer-inner">
+        <span>HW2C Studio · 可视化硬件到代码工作台</span>
+        <span><a href="https://github.com/jinliangliu/hw2c-studio">GitHub</a> · <a href="https://jinliangliu.github.io/hw2c-studio/">主页</a> · <a href="./studio.html">工作台</a></span>
+      </div>
+    </footer>
+
   </body>
 </html>
